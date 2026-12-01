@@ -99,7 +99,11 @@ export function StreamView({ snapshot, preview, stocks, onTerminal, onReset }: P
       if (kind === "download") await downloadResult(job.id);
       else if (kind === "sync") { setJob(await getJob(job.id)); setSnapshotError(null); }
       else await cancelJob(job.id);
-    } catch (err) { setError(err instanceof Error ? err.message : "操作失败，请重试。"); }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "操作失败，请重试。";
+      if (kind === "download") setSnapshotError(message);
+      else setError(message);
+    }
     finally { setBusy(null); }
   }
   return <section className="workbench-panel task-workspace" aria-label="任务工作区">
@@ -117,7 +121,7 @@ export function StreamView({ snapshot, preview, stocks, onTerminal, onReset }: P
       {!items.length && <tr><td colSpan={5}><div className="workspace-empty"><svg aria-hidden="true" viewBox="0 0 48 48"><path d="M13 7h16l7 7v27H13zM28 7v9h8M19 24h11M19 30h11" /></svg><h3>{job ? "尚无逐份处理记录" : "你的下一份研究，从这里开始"}</h3><p>{job ? "任务记录已保存；本批次尚未提供逐份报告状态。" : "在左侧找到公司并选择报告期，这里会展示待分析的报告。"}</p></div></td></tr>}
     </tbody></table></div>
     {job && <div className="task-actions"><div><span className="font-mono text-xs text-fg-3">批次 {job.id.slice(0, 8)}</span>{job.rows !== undefined && !active && <span className="ml-3 text-xs text-fg-2">{job.rows} 条观测值</span>}</div><div className="flex gap-2">{active && <Button variant="danger-ghost" size="sm" disabled={busy !== null} onClick={() => void action("cancel")}>{busy === "cancel" ? "取消中…" : "取消任务"}</Button>}{job.status === "done" && <Button variant="primary" size="sm" disabled={!job.download_available || busy !== null || snapshotPending || !!snapshotError} onClick={() => void action("download")}>{busy === "download" ? "下载中…" : snapshotPending ? "确认结果…" : snapshotError || job.download_available === undefined ? "结果状态待确认" : job.download_available ? "下载 xlsx" : artifact?.label}</Button>}</div></div>}
-    {snapshotError && <div className="mx-5 mb-3 text-xs leading-relaxed text-fg-2"><p role="alert">{snapshotError}</p><Button size="sm" className="mt-2" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "读取中…" : "重新读取状态"}</Button></div>}
+    {snapshotError && <div className="mx-5 mb-3 text-xs leading-relaxed text-fg-2"><p role="alert">{snapshotError}</p><Button size="sm" className="mt-2" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "读取中…" : "刷新附件状态"}</Button></div>}
     {job?.status === "done" && job.download_available !== undefined && artifact && !snapshotError && !snapshotPending && <div className={`mx-5 mb-3 text-xs leading-relaxed ${artifact.warning ? "text-amber-800" : "text-fg-3"}`}><p role={artifact.warning ? "alert" : "status"}>{artifact.message}</p>{artifact.refresh && <Button size="sm" className="mt-2" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "读取中…" : "刷新附件状态"}</Button>}</div>}
     {job?.error && <p role="alert" className="mx-5 mb-3 text-xs leading-relaxed text-red-700">{job.error}</p>}
     {error && <p role="alert" className="mx-5 mb-3 text-xs leading-relaxed text-red-700">{error}</p>}

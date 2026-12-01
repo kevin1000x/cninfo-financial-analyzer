@@ -129,7 +129,7 @@ it("lets a completed stream retry an unavailable status refresh without claiming
   act(() => { receive?.({ id: "1", event: "done", data: JSON.stringify({ type: "done", rows: 1, result_path: "result.xlsx", history_saved: true }) }); });
   await screen.findByText("任务已结束，但结果文件状态尚未确认。请重新读取状态。");
   expect(screen.queryByRole("button", { name: "附件不可用" })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "重新读取状态" }));
+  await user.click(screen.getByRole("button", { name: "刷新附件状态" }));
   const download = await screen.findByRole("button", { name: "下载 xlsx" });
   expect(download.hasAttribute("disabled")).toBe(false);
 });
@@ -246,4 +246,27 @@ it("shows durable history downloads separately from legacy missing files", async
   expect(screen.getAllByRole("button", { name: "下载" })).toHaveLength(1);
   await user.click(screen.getByRole("button", { name: "下载" }));
   expect(mocks.downloadResult).toHaveBeenCalledWith("cloud-job");
+});
+
+it.each([410, 503])("refreshes the attachment after download HTTP %s without assuming that storage is missing", async status => {
+  const user = userEvent.setup();
+  const stored: JobSnapshot = { ...completed, download_available: true, artifact_status: "stored", artifact_durable: true };
+  mocks.downloadResult.mockRejectedValueOnce(Object.assign(new Error(status === 410 ? "结果文件已过期或不可用。" : "服务暂不可用，请稍后重试。"), { status })).mockResolvedValue(undefined);
+  mocks.getJob.mockResolvedValue(status === 410 ? { ...completed, artifact_status: "missing", artifact_durable: false } : stored);
+  render(<StreamView snapshot={stored} preview={[]} stocks={[]} onTerminal={vi.fn()} onReset={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "下载 xlsx" }));
+  expect(screen.queryByText("结果文件已保存到云端，可从历史记录下载。")).toBeNull();
+  expect(screen.queryByText(/结果文件已缺失/)).toBeNull();
+  expect(screen.getByRole("button", { name: "结果状态待确认" }).hasAttribute("disabled")).toBe(true);
+  await user.click(screen.getByRole("button", { name: "刷新附件状态" }));
+  expect(mocks.getJob).toHaveBeenCalledWith(completed.id);
+  if (status === 410) {
+    expect(await screen.findByText("这条记录的结果文件已缺失。历史仍保留，可重新运行分析。")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "附件已缺失" }).hasAttribute("disabled")).toBe(true);
+  } else {
+    expect(await screen.findByText("结果文件已保存到云端，可从历史记录下载。")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "下载 xlsx" }));
+    expect(mocks.downloadResult).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  }
 });

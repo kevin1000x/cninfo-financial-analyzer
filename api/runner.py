@@ -32,6 +32,9 @@ from uuid import uuid4
 
 from loguru import logger
 
+from .artifact_storage import (
+    ArtifactMissing, ArtifactUnavailable, InvalidArtifact, get_artifact_storage, prepare_file, public_artifact,
+)
 from .progress import apply_report, initial_progress
 from .workbench_store import INSTANCE_ID, StoreUnavailable, get_store, now_iso
 
@@ -57,6 +60,7 @@ class JobSpec:
     financial_data_source: str = "none"
     delete_pdf: bool = True
     save_parsed_text: bool = True
+    company_names: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -92,6 +96,10 @@ class JobState:
     history_saved: bool = True
     store: Any = field(default=None, repr=False)
     persistence_lock: Any = field(default_factory=threading.Lock, repr=False)
+    artifact: Optional[dict] = None
+    artifact_status: str = "none"
+    artifact_error: Optional[str] = None
+    artifact_committed: bool = False
 
     def __post_init__(self):
         if not self.progress:
@@ -186,8 +194,10 @@ def job_record(job: JobState) -> dict:
         "started_at": job.started_at, "finished_at": job.finished_at,
         "spec": {"company_codes": job.spec.company_codes, "years": job.spec.years,
                  "report_types": job.spec.report_types,
+                 "company_names": job.spec.company_names,
                  "financial_data_source": job.spec.financial_data_source},
         "progress": job.progress, "rows": job.rows, "error": job.error,
+        "artifact": job.artifact, "artifact_status": job.artifact_status, "artifact_error": job.artifact_error,
     }
 
 
@@ -195,7 +205,9 @@ def job_summary(job: JobState) -> dict:
     summary = job_record(job)
     summary.pop("user_id")
     summary.pop("instance_id")
-    summary["download_available"] = bool(job.status == "done" and job.result_path and Path(job.result_path).is_file())
+    summary.update(public_artifact(summary, committed=job.artifact_committed))
+    summary["download_available"] = bool(job.status == "done" and (
+        summary["artifact_durable"] or (job.result_path and Path(job.result_path).is_file())))
     summary["history_saved"] = job.history_saved
     summary["history_syncing"] = job.persistence_lock.locked()
     return summary
@@ -210,8 +222,26 @@ def persist_job_state(job: JobState) -> None:
     with job.persistence_lock:
         job.history_saved = False
         try:
+            if job.status == "done" and job.artifact_status != "stored" and (job.result_path or job.rows > 0):
+                try:
+                    if not job.result_path:
+                        raise ArtifactMissing()
+                    metadata, data = prepare_file(job.result_path, job.owner_id, job.id)
+                    if job.artifact and job.artifact["sha256"] != metadata["sha256"]:
+                        raise InvalidArtifact()
+                    job.artifact = metadata
+                    job.artifact_status, job.artifact_error = "pending", None
+                    # Register the immutable candidate BEFORE upload. A restart
+                    # between storage and DB commits can recover by this key.
+                    job.store.update_job(job.id, job.owner_id, job_record(job))
+                    get_artifact_storage().upload(metadata, data, job.owner_id, job.id)
+                    job.artifact_status = "stored"
+                except (ArtifactMissing, ArtifactUnavailable, InvalidArtifact) as exc:
+                    job.artifact_status = "missing" if isinstance(exc, ArtifactMissing) else "failed"
+                    job.artifact_error = str(exc)
             job.store.update_job(job.id, job.owner_id, job_record(job))
             job.history_saved = True
+            job.artifact_committed = job.artifact_status == "stored"
         except StoreUnavailable:
             job.history_saved = False
             logger.warning("Task history could not be saved; the next state update will retry")
@@ -291,6 +321,7 @@ def _enqueue(loop: asyncio.AbstractEventLoop, job: JobState, payload: Dict[str, 
             persist_job_state(job)
         payload["history_saved"] = job.history_saved
         payload["history_syncing"] = job.persistence_lock.locked()
+        payload.update(public_artifact(job_record(job), committed=job.artifact_committed))
     if loop.is_closed():
         _stamp(job, payload)
         job.history.append(payload)

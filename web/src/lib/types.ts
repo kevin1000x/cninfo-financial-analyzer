@@ -28,6 +28,12 @@ export interface TaskProgress {
   items: ReportTask[];
 }
 
+export interface ArtifactState {
+  artifact_status?: "none" | "pending" | "stored" | "failed" | "missing";
+  artifact_error?: string | null;
+  artifact_durable?: boolean;
+}
+
 export type JobEvent = (
   | { type: "status"; status: string }
   | { type: "task_progress"; progress: TaskProgress }
@@ -40,7 +46,7 @@ export type JobEvent = (
     }
   | { type: "done"; rows: number; result_path: string | null }
   | { type: "error"; error: string; trace: string }
-  | { type: "eof" }) & { history_saved?: boolean; history_syncing?: boolean };
+  | { type: "eof" }) & ArtifactState & { history_saved?: boolean; history_syncing?: boolean };
 
 export interface CreateJobRequest {
   company_codes: string[];
@@ -55,7 +61,7 @@ export interface CreateJobResponse {
   status: JobStatus;
 }
 
-export interface JobSnapshot {
+export interface JobSnapshot extends ArtifactState {
   id: string;
   status: JobStatus;
   started_at: string | null;
@@ -72,6 +78,7 @@ export interface JobSnapshot {
   history_syncing?: boolean;
   spec: {
     company_codes: string[];
+    company_names?: Record<string, string>;
     years: number[];
     report_types: string[];
   };

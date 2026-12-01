@@ -129,7 +129,7 @@ it("lets a completed stream retry an unavailable status refresh without claiming
   act(() => { receive?.({ id: "1", event: "done", data: JSON.stringify({ type: "done", rows: 1, result_path: "result.xlsx", history_saved: true }) }); });
   await screen.findByText("任务已结束，但结果文件状态尚未确认。请重新读取状态。");
   expect(screen.queryByRole("button", { name: "附件不可用" })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "重新读取状态" }));
+  await user.click(screen.getByRole("button", { name: "刷新附件状态" }));
   const download = await screen.findByRole("button", { name: "下载 xlsx" });
   expect(download.hasAttribute("disabled")).toBe(false);
 });
@@ -168,4 +168,105 @@ it("shows an in-flight history write as syncing and refreshes its confirmed resu
   await user.click(screen.getByRole("button", { name: "刷新同步状态" }));
   await waitFor(() => expect(screen.queryByText("正在同步历史…")).toBeNull());
   expect(mocks.getJob).toHaveBeenCalledWith(completed.id);
+});
+
+it("opens an older saved batch with server company names while the current selection is empty", async () => {
+  const user = userEvent.setup();
+  const named = { ...completed, spec: { ...completed.spec, company_names: { "600519": "贵州茅台" } } };
+  mocks.listJobs.mockResolvedValue({ items: [named], total: 1 });
+  mocks.getJob.mockResolvedValue(named);
+  window.location.hash = "#/history";
+  render(provider(<App />, true));
+  const history = await screen.findByRole("table", { name: "已保存的分析任务" });
+  expect(await within(history).findByText("贵州茅台")).toBeTruthy();
+  expect(within(history).getAllByText("600519")).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "查看" }));
+  const task = await screen.findByRole("table", { name: "当前批次逐份报告状态" });
+  expect(within(task).getByText("贵州茅台")).toBeTruthy();
+  expect(within(task).getAllByText("600519")).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "移除 贵州茅台" })).toBeNull();
+  expect(mocks.streamJob).not.toHaveBeenCalled();
+});
+
+it("uses the saved name over draft labels and falls back to a single code for unresolved companies", () => {
+  const snapshot = { ...completed, spec: { ...completed.spec, company_names: { "600519": "贵州茅台" } } };
+  const props = { preview: [], stocks: [{ ...stock, name: "当前配置中的其他名称" }], onTerminal: vi.fn(), onReset: vi.fn() };
+  const view = render(<StreamView {...props} snapshot={snapshot} />);
+  expect(screen.getByText("贵州茅台")).toBeTruthy();
+  expect(screen.queryByText("当前配置中的其他名称")).toBeNull();
+  view.unmount();
+  render(<StreamView {...props} snapshot={completed} />);
+  expect(screen.getAllByText("600519")).toHaveLength(1);
+  expect(screen.queryByText("当前配置中的其他名称")).toBeNull();
+});
+
+it("summarizes named and unresolved companies without repeating codes in history", async () => {
+  const mixed = { ...completed, spec: { ...completed.spec, company_codes: ["600519", "600309", "000001"], company_names: { "600519": "贵州茅台" } } };
+  mocks.listJobs.mockResolvedValue({ items: [mixed], total: 1 });
+  render(<HistoryView onOpen={vi.fn()} />);
+  const title = await screen.findByText("贵州茅台 · 600309 等 3 家");
+  const cell = title.closest("td")!;
+  expect(within(cell).getByText("600519")).toBeTruthy();
+  expect(cell.textContent?.match(/600309/g)).toHaveLength(1);
+});
+
+it("keeps a local result downloadable after cloud upload fails and confirms durable storage on refresh", async () => {
+  const user = userEvent.setup();
+  mocks.getJob.mockResolvedValue({ ...completed, download_available: true, artifact_status: "stored", artifact_durable: true });
+  render(<StreamView snapshot={{ ...completed, download_available: true, artifact_status: "failed", artifact_durable: false }} preview={[]} stocks={[]} onTerminal={vi.fn()} onReset={vi.fn()} />);
+  expect(screen.getByRole("alert").textContent).toContain("请及时下载当前文件");
+  expect(screen.queryByText("结果文件已保存到云端，可从历史记录下载。")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "下载 xlsx" }));
+  expect(mocks.downloadResult).toHaveBeenCalledWith(completed.id);
+  await user.click(screen.getByRole("button", { name: "刷新附件状态" }));
+  expect(await screen.findByText("结果文件已保存到云端，可从历史记录下载。")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("distinguishes pending uploads from missing artifacts without enabling an unavailable download", async () => {
+  const user = userEvent.setup();
+  mocks.getJob.mockResolvedValue({ ...completed, artifact_status: "missing", artifact_durable: false });
+  render(<StreamView snapshot={{ ...completed, artifact_status: "pending", artifact_durable: false }} preview={[]} stocks={[]} onTerminal={vi.fn()} onReset={vi.fn()} />);
+  expect(screen.getByRole("button", { name: "正在保存附件…" }).hasAttribute("disabled")).toBe(true);
+  expect(screen.queryByText(/结果文件已缺失/)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "刷新附件状态" }));
+  expect(await screen.findByText("这条记录的结果文件已缺失。历史仍保留，可重新运行分析。")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "附件已缺失" }).hasAttribute("disabled")).toBe(true);
+  expect(mocks.downloadResult).not.toHaveBeenCalled();
+});
+
+it("shows durable history downloads separately from legacy missing files", async () => {
+  const user = userEvent.setup();
+  const stored = { ...completed, id: "cloud-job", download_available: true, artifact_status: "stored", artifact_durable: true };
+  const missing = { ...completed, id: "old-job", artifact_status: "missing", artifact_durable: false };
+  mocks.listJobs.mockResolvedValue({ items: [stored, missing], total: 2 });
+  render(<HistoryView onOpen={vi.fn()} />);
+  expect(await screen.findByText("云端已保存")).toBeTruthy();
+  expect(screen.getByText("附件已缺失")).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: "下载" })).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "下载" }));
+  expect(mocks.downloadResult).toHaveBeenCalledWith("cloud-job");
+});
+
+it.each([410, 503])("refreshes the attachment after download HTTP %s without assuming that storage is missing", async status => {
+  const user = userEvent.setup();
+  const stored: JobSnapshot = { ...completed, download_available: true, artifact_status: "stored", artifact_durable: true };
+  mocks.downloadResult.mockRejectedValueOnce(Object.assign(new Error(status === 410 ? "结果文件已过期或不可用。" : "服务暂不可用，请稍后重试。"), { status })).mockResolvedValue(undefined);
+  mocks.getJob.mockResolvedValue(status === 410 ? { ...completed, artifact_status: "missing", artifact_durable: false } : stored);
+  render(<StreamView snapshot={stored} preview={[]} stocks={[]} onTerminal={vi.fn()} onReset={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "下载 xlsx" }));
+  expect(screen.queryByText("结果文件已保存到云端，可从历史记录下载。")).toBeNull();
+  expect(screen.queryByText(/结果文件已缺失/)).toBeNull();
+  expect(screen.getByRole("button", { name: "结果状态待确认" }).hasAttribute("disabled")).toBe(true);
+  await user.click(screen.getByRole("button", { name: "刷新附件状态" }));
+  expect(mocks.getJob).toHaveBeenCalledWith(completed.id);
+  if (status === 410) {
+    expect(await screen.findByText("这条记录的结果文件已缺失。历史仍保留，可重新运行分析。")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "附件已缺失" }).hasAttribute("disabled")).toBe(true);
+  } else {
+    expect(await screen.findByText("结果文件已保存到云端，可从历史记录下载。")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "下载 xlsx" }));
+    expect(mocks.downloadResult).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  }
 });

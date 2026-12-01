@@ -48,6 +48,12 @@ class MemoryStore:
         row = self.jobs.get(job_id)
         return deepcopy(row) if row and row["user_id"] == user_id else None
 
+    def update_artifact(self, job_id, user_id, artifact, state, error=None):
+        self.check()
+        row = self.jobs[job_id]
+        assert row["user_id"] == user_id and row["artifact"]["key"] == artifact["key"]
+        row.update(artifact_status=state, artifact_error=error)
+
     def list_jobs(self, user_id, limit, offset):
         self.check()
         rows = [deepcopy(row) for row in self.jobs.values() if row["user_id"] == user_id]

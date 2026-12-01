@@ -113,3 +113,26 @@ def test_public_endpoint_has_bounds_and_does_not_require_session(catalog, monkey
         assert client.get("/stocks", params={"q": "gzmt"}).json()["items"][0]["code"] == "600519"
         assert client.get("/stocks", params={"limit": 5000}).status_code == 422
         assert client.get("/stocks", params={"q": "x" * 65}).status_code == 422
+
+
+def test_batch_names_resolve_exact_codes_once_and_preserve_leading_zeros(catalog, monkeypatch):
+    calls = []
+
+    def fetch(url, **kwargs):
+        calls.append(url)
+        return Response(ROWS)
+    monkeypatch.setattr(catalog_module.requests, "get", fetch)
+    assert catalog.names(["000001", "600519", "6005", "999999"]) == {
+        "000001": "平安银行", "600519": "贵州茅台",
+    }
+    assert catalog.names(["600519"]) == {"600519": "贵州茅台"}
+    assert calls == [catalog_module.STOCK_LIST_URL]
+
+
+def test_batch_names_use_last_good_snapshot_and_empty_batch_does_not_fetch(catalog, monkeypatch):
+    assert catalog.names([]) == {}
+    assert not catalog._loaded
+    expected = catalog.names(["000001"])
+    monkeypatch.setattr(catalog_module.time, "time", lambda: catalog._updated + CACHE_TTL_SECONDS + 1)
+    monkeypatch.setattr(catalog_module.requests, "get", lambda *a, **kw: Response([]))
+    assert catalog.names(["000001"]) == expected

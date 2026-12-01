@@ -101,17 +101,31 @@ class StockCatalog:
             # Read-only disks still benefit from the valid in-memory snapshot.
             pass
 
+    def _ensure_items(self) -> float:
+        """Refresh once per TTL; callers hold the catalog lock."""
+        self._load()
+        now = time.time()
+        if now - self._updated >= CACHE_TTL_SECONDS and now >= self._retry_after:
+            try:
+                self._refresh(now)
+            except (requests.RequestException, ValueError, AttributeError):
+                pass
+        if not self._items:
+            raise CatalogUnavailable("证券目录暂不可用，请稍后重试；仍可使用六位股票代码")
+        return now
+
+    def names(self, codes: list[str]) -> dict[str, str]:
+        """Resolve a whole history page against one canonical directory snapshot."""
+        if not codes:
+            return {}
+        wanted = set(codes)
+        with self._lock:
+            self._ensure_items()
+            return {row["code"]: row["name"] for row in self._items if row["code"] in wanted}
+
     def search(self, query: str, limit: int = 20) -> dict:
         with self._lock:
-            self._load()
-            now = time.time()
-            if now - self._updated >= CACHE_TTL_SECONDS and now >= self._retry_after:
-                try:
-                    self._refresh(now)
-                except (requests.RequestException, ValueError, AttributeError):
-                    pass
-            if not self._items:
-                raise CatalogUnavailable("证券目录暂不可用，请稍后重试；仍可使用六位股票代码")
+            now = self._ensure_items()
             needle = _search_key(query)
             matches = [row for row in self._items if any(
                 needle in _search_key(row[field]) for field in ("code", "name", "pinyin")

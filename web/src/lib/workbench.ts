@@ -1,9 +1,26 @@
-import type { CreateJobRequest, JobStatus, ReportTask, TaskProgress } from "./types";
+import type { CreateJobRequest, JobSnapshot, JobStatus, ReportTask, TaskProgress } from "./types";
 import { parseStockCodes, type Stock } from "./stocks";
 
 export const REPORT_LABELS: Record<string, string> = { annual: "年报", semi_annual: "半年报", quarterly: "季报" };
 export const STATUS_LABELS: Record<JobStatus, string> = { pending: "等待中", running: "处理中", done: "已完成", error: "失败", cancelled: "已取消", interrupted: "已中断" };
 export const TASK_LABELS: Record<ReportTask["status"], string> = { pending: "等待中", running: "处理中", done: "已完成", error: "失败", skipped: "已跳过" };
+
+export function companyName(code: string, names?: Record<string, string>): string | undefined {
+  const name = names?.[code]?.trim();
+  return name && name !== code ? name : undefined;
+}
+
+export function artifactPresentation(job: JobSnapshot) {
+  if (job.artifact_status === "pending") return { label: "正在保存附件…", message: "结果文件正在保存到云端，请稍后刷新确认。", refresh: true, warning: false };
+  if (job.artifact_status === "failed") return { label: "附件保存失败", message: job.download_available ? "结果尚未保存到云端，请及时下载当前文件，也可刷新状态重试保存。" : "结果未能保存到云端，当前无法下载。请刷新状态重试。", refresh: true, warning: true };
+  if (job.artifact_status === "missing") return { label: "附件已缺失", message: "这条记录的结果文件已缺失。历史仍保留，可重新运行分析。", refresh: false, warning: false };
+  if (job.artifact_status === "stored" && job.artifact_durable) return job.download_available
+    ? { label: "云端已保存", message: "结果文件已保存到云端，可从历史记录下载。", refresh: false, warning: false }
+    : { label: "附件暂不可用", message: "云端附件当前无法读取，请稍后刷新状态。", refresh: true, warning: false };
+  if (job.download_available) return { label: "尚未确认云端保存", message: "结果尚未确认保存到云端，请及时下载当前文件。", refresh: true, warning: false };
+  if (job.artifact_status === "none") return { label: "未生成附件", message: "该批次未生成结果文件。", refresh: false, warning: false };
+  return { label: "附件不可用", message: "该批次已完成，结果文件当前不可用。历史记录仍保留，可重新运行分析。", refresh: false, warning: false };
+}
 
 export interface AnalysisDraft {
   stocks: Stock[];

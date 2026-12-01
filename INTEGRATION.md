@@ -119,15 +119,37 @@ worker state and validated stock entries using a **server-only**
 Pages build variables. Apply the reviewed SQL migration and configure that
 secret on the existing HF Space before publishing the new backend.
 
-Job history and watchlists persist in Postgres. The single compute slot, running
-worker and result attachments remain instance-local. On the first store access
-a new instance marks prior-instance unfinished jobs as interrupted, retaining
-actual completed report counts. Do not run a second API instance against this
-production database: the current reconciliation intentionally assumes one
-active API instance, including during a local preview. Completed history does
-not promise that an ephemeral attachment still exists. A failed trusted write
-is exposed as unsaved history and can be retried; it is not shown as successful
-persistence.
+Job history and watchlists persist in Postgres. Completed Excel results are
+uploaded to the private Supabase Storage bucket `workbench-results`, with a
+20 MiB per-file limit and XLSX-only content type. Apply
+`supabase/migrations/20261201174434_workbench_result_artifacts.sql` before the
+backend release; it adds the artifact metadata and creates the restricted
+bucket. The existing server-only Supabase credential handles uploads and
+owner-checked downloads. No public URLs or browser Storage policies are needed.
+See the [Supabase private-bucket model](https://supabase.com/docs/guides/storage/buckets/fundamentals).
+
+The UI distinguishes saved attachments, an in-progress save, and a failed save.
+An attachment is durable only after upload and its metadata write both succeed.
+Downloads validate the owner, content size and SHA-256. Backend restarts retain
+saved downloads; temporary Storage failures return 503 so they can be retried.
+Files already lost before this migration cannot be recovered from summary
+records alone. Older rows still resolve company names from the cached CNINFO
+directory; newly submitted tasks retain the canonical names in their spec.
+
+The single compute slot, running worker and SSE logs remain instance-local. On
+the first store access a new instance marks prior-instance unfinished jobs as
+interrupted, retaining actual completed report counts. Do not run a second API
+instance against this production database: reconciliation assumes one active
+API instance, including during a local preview. Failed trusted writes are
+exposed as unsaved history, rather than claimed as durable persistence.
+
+For live acceptance, use `scripts/smoke_workbench.py` with a new gitignored
+`--accounts-file .env.qa-artifacts.json`. Wait for a real completed result,
+restart the existing backend, then rerun with the same file and
+`--verify-restart` to compare the downloaded bytes. Finally `--cleanup` removes
+only those fixture-owned Storage objects and test accounts. User deletion does
+not automatically delete Storage objects; any future account-deletion feature
+must remove that user's files through the Storage API before deleting Auth data.
 
 ### Optional local development
 

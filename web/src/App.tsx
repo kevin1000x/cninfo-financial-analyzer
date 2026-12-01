@@ -56,9 +56,12 @@ function Workbench({ draft, setDraft, onAuthRequest }: { draft: AnalysisDraft; s
   const submit = useCallback(async (request: CreateJobRequest) => {
     const response = await createJob(request);
     saveActiveJobId(response.job_id, owner);
-    setJob({ id: response.job_id, status: response.status, started_at: null, finished_at: null, error: null, result_path: null, history_length: 0, spec: request, progress: { done: 0, total: request.company_codes.length * request.years.length * request.report_types.length, succeeded: 0, failed: 0, items: request.company_codes.flatMap(code => request.years.flatMap(year => request.report_types.map(report_type => ({ code, year, report_type, status: "pending" as const, stage: "pending" })))) } });
+    // Keep selected catalogue labels in the initial view. The server owns the
+    // saved name snapshot and replaces this transient view on the next read.
+    const company_names = Object.fromEntries(draft.stocks.filter(stock => request.company_codes.includes(stock.code)).map(stock => [stock.code, stock.name]));
+    setJob({ id: response.job_id, status: response.status, started_at: null, finished_at: null, error: null, result_path: null, history_length: 0, spec: { ...request, company_names }, progress: { done: 0, total: request.company_codes.length * request.years.length * request.report_types.length, succeeded: 0, failed: 0, items: request.company_codes.flatMap(code => request.years.flatMap(year => request.report_types.map(report_type => ({ code, year, report_type, status: "pending" as const, stage: "pending" })))) } });
     setActive(true); setRestoreError(null);
-  }, [owner]);
+  }, [owner, draft.stocks]);
   const terminal = useCallback(() => setActive(false), []);
   function reset() { saveActiveJobId(null, owner); setJob(null); setActive(false); setRestoreError(null); }
   async function openHistory(summary: JobSummary) {

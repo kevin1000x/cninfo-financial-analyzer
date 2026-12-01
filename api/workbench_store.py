@@ -117,6 +117,16 @@ class SupabaseWorkbenchStore:
         }))
         return rows[0] if rows else None
 
+    def update_artifact(self, job_id: str, user_id: str, artifact: dict, state: str, error=None) -> None:
+        # Terminal artifact recovery is allowed after its original API exits.
+        # Identity, lifecycle and the full immutable candidate must all match.
+        rows = self._rows(self._request("PATCH", JOBS, params={
+            "id": f"eq.{job_id}", "user_id": f"eq.{_owner(user_id)}", "status": "eq.done",
+            "artifact->>key": f"eq.{artifact['key']}",
+        }, body={"artifact_status": state, "artifact_error": error}, prefer="return=representation"))
+        if len(rows) != 1:
+            raise StoreUnavailable()
+
     def list_jobs(self, user_id: str, limit: int, offset: int) -> tuple[list[dict], int]:
         response = self._request("GET", JOBS, params={
             "user_id": f"eq.{_owner(user_id)}", "order": "created_at.desc,id.desc",

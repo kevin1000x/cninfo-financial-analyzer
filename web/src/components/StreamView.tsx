@@ -3,7 +3,7 @@ import type { JobEvent, JobSnapshot, JobStatus, ReportTask } from "@/lib/types";
 import type { Stock } from "@/lib/stocks";
 import { cancelJob, downloadResult, getJob, streamJob } from "@/lib/api";
 import { advanceEventId } from "@/lib/sse";
-import { isActive, progressPercent, REPORT_LABELS, STATUS_LABELS, TASK_LABELS } from "@/lib/workbench";
+import { artifactPresentation, companyName, isActive, progressPercent, REPORT_LABELS, STATUS_LABELS, TASK_LABELS } from "@/lib/workbench";
 import { Button, Chip } from "./ui";
 
 interface Props {
@@ -55,6 +55,7 @@ export function StreamView({ snapshot, preview, stocks, onTerminal, onReset }: P
       try { event = JSON.parse(raw.data) as JobEvent; }
       catch { return; }
       if (typeof event.history_saved === "boolean") setJob(previous => previous ? { ...previous, history_saved: event.history_saved, history_syncing: event.history_syncing ?? false } : previous);
+      if (event.artifact_status) setJob(previous => previous ? { ...previous, artifact_status: event.artifact_status, artifact_error: event.artifact_error, artifact_durable: event.artifact_durable } : previous);
       if (event.type === "task_progress") {
         setJob(previous => previous ? { ...previous, progress: event.progress } : previous);
       } else if (event.type === "status") {
@@ -89,6 +90,8 @@ export function StreamView({ snapshot, preview, stocks, onTerminal, onReset }: P
   const percentage = progressPercent(job?.progress);
   const reach = !job ? 0 : job.status === "done" ? 3 : job.status === "pending" ? 0 : total > 0 && settled === total ? 2 : 1;
   const visibleEvents = events.filter(item => item.key > clearedThrough);
+  const names = job ? job.spec.company_names : Object.fromEntries(stocks.map(stock => [stock.code, stock.name]));
+  const artifact = job ? artifactPresentation(job) : null;
   async function action(kind: "cancel" | "download" | "sync") {
     if (!job) return;
     setBusy(kind); setError(null);
@@ -107,12 +110,15 @@ export function StreamView({ snapshot, preview, stocks, onTerminal, onReset }: P
     {job?.history_saved === false && job.history_syncing && <div className="mx-5 mb-4 flex items-center justify-between gap-2 rounded border border-border bg-surface-2 px-3 py-2 text-xs text-fg-2"><p role="status">正在同步历史…</p><Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "读取中…" : "刷新同步状态"}</Button></div>}
     {job?.history_saved === false && !job.history_syncing && <div className="mx-5 mb-4 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800"><p role="alert">历史同步失败。请保留当前页面，并及时下载可用结果；任务尚未确认保存到云端。</p><Button size="sm" variant="ghost" className="mt-1" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "同步中…" : "重试同步"}</Button></div>}
     <div className="report-table-wrap"><table className="research-table"><caption className="sr-only">{job ? "当前批次逐份报告状态" : "当前配置预览，未开始执行"}</caption><thead><tr><th>公司名称</th><th>报告期</th><th>类型</th><th>状态</th><th>处理阶段</th></tr></thead><tbody>
-      {items.map(item => <tr key={`${item.code}-${item.year}-${item.report_type}`}><td><span className="company-name">{stocks.find(stock => stock.code === item.code)?.name ?? item.code}</span><span className="table-meta font-mono">{item.code}</span></td><td className="font-mono">{item.year}</td><td>{REPORT_LABELS[item.report_type] ?? item.report_type}</td><td><span className={`row-status ${job ? `status-${item.status}` : ""}`}><span aria-hidden="true">{!job ? "·" : item.status === "done" ? "✓" : item.status === "error" ? "!" : item.status === "running" ? "◌" : "·"}</span>{job ? TASK_LABELS[item.status] : "未提交"}</span></td><td className="stage-cell" title={item.error}>{job ? stageLabel(item.stage) : "配置预览"}{item.error && <span className="table-meta text-red-700">{item.error}</span>}</td></tr>)}
+      {items.map(item => {
+        const name = companyName(item.code, names);
+        return <tr key={`${item.code}-${item.year}-${item.report_type}`}><td><span className="company-name">{name ?? item.code}</span>{name && <span className="table-meta font-mono">{item.code}</span>}</td><td className="font-mono">{item.year}</td><td>{REPORT_LABELS[item.report_type] ?? item.report_type}</td><td><span className={`row-status ${job ? `status-${item.status}` : ""}`}><span aria-hidden="true">{!job ? "·" : item.status === "done" ? "✓" : item.status === "error" ? "!" : item.status === "running" ? "◌" : "·"}</span>{job ? TASK_LABELS[item.status] : "未提交"}</span></td><td className="stage-cell" title={item.error}>{job ? stageLabel(item.stage) : "配置预览"}{item.error && <span className="table-meta text-red-700">{item.error}</span>}</td></tr>;
+      })}
       {!items.length && <tr><td colSpan={5}><div className="workspace-empty"><svg aria-hidden="true" viewBox="0 0 48 48"><path d="M13 7h16l7 7v27H13zM28 7v9h8M19 24h11M19 30h11" /></svg><h3>{job ? "尚无逐份处理记录" : "你的下一份研究，从这里开始"}</h3><p>{job ? "任务记录已保存；本批次尚未提供逐份报告状态。" : "在左侧找到公司并选择报告期，这里会展示待分析的报告。"}</p></div></td></tr>}
     </tbody></table></div>
-    {job && <div className="task-actions"><div><span className="font-mono text-xs text-fg-3">批次 {job.id.slice(0, 8)}</span>{job.rows !== undefined && !active && <span className="ml-3 text-xs text-fg-2">{job.rows} 条观测值</span>}</div><div className="flex gap-2">{active && <Button variant="danger-ghost" size="sm" disabled={busy !== null} onClick={() => void action("cancel")}>{busy === "cancel" ? "取消中…" : "取消任务"}</Button>}{job.status === "done" && <Button variant="primary" size="sm" disabled={!job.download_available || busy !== null || snapshotPending || !!snapshotError} onClick={() => void action("download")}>{busy === "download" ? "下载中…" : snapshotPending ? "确认结果…" : snapshotError || job.download_available === undefined ? "结果状态待确认" : job.download_available ? "下载 xlsx" : "附件不可用"}</Button>}</div></div>}
+    {job && <div className="task-actions"><div><span className="font-mono text-xs text-fg-3">批次 {job.id.slice(0, 8)}</span>{job.rows !== undefined && !active && <span className="ml-3 text-xs text-fg-2">{job.rows} 条观测值</span>}</div><div className="flex gap-2">{active && <Button variant="danger-ghost" size="sm" disabled={busy !== null} onClick={() => void action("cancel")}>{busy === "cancel" ? "取消中…" : "取消任务"}</Button>}{job.status === "done" && <Button variant="primary" size="sm" disabled={!job.download_available || busy !== null || snapshotPending || !!snapshotError} onClick={() => void action("download")}>{busy === "download" ? "下载中…" : snapshotPending ? "确认结果…" : snapshotError || job.download_available === undefined ? "结果状态待确认" : job.download_available ? "下载 xlsx" : artifact?.label}</Button>}</div></div>}
     {snapshotError && <div className="mx-5 mb-3 text-xs leading-relaxed text-fg-2"><p role="alert">{snapshotError}</p><Button size="sm" className="mt-2" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "读取中…" : "重新读取状态"}</Button></div>}
-    {job?.status === "done" && job.download_available === false && !snapshotError && !snapshotPending && <p className="px-5 pb-3 text-xs text-fg-3">该批次已完成，结果文件当前不可用。历史记录仍保留，可重新运行分析。</p>}
+    {job?.status === "done" && job.download_available !== undefined && artifact && !snapshotError && !snapshotPending && <div className={`mx-5 mb-3 text-xs leading-relaxed ${artifact.warning ? "text-amber-800" : "text-fg-3"}`}><p role={artifact.warning ? "alert" : "status"}>{artifact.message}</p>{artifact.refresh && <Button size="sm" className="mt-2" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "读取中…" : "刷新附件状态"}</Button>}</div>}
     {job?.error && <p role="alert" className="mx-5 mb-3 text-xs leading-relaxed text-red-700">{job.error}</p>}
     {error && <p role="alert" className="mx-5 mb-3 text-xs leading-relaxed text-red-700">{error}</p>}
     {connection && <p role="status" className="mx-5 mb-3 text-xs text-fg-3">{connection}</p>}

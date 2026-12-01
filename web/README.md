@@ -144,7 +144,7 @@ functions/api/proxy/
 
 The active `job_id` is mirrored to `localStorage`. On page load the app calls `GET /api/proxy/jobs/{id}` first; if the backend still knows about it, the SSE stream is reattached and the user sees the full history (capped at 1000 events on the backend) replayed as if they never left.
 
-If the backend has restarted (in-memory job state is lost), the stale id is silently dropped and the form is shown.
+After a backend restart, the authenticated API restores the persisted task summary. Saved Excel attachments remain downloadable from history; in-memory SSE logs are unavailable. An unfinished task becomes interrupted rather than continuing to claim it is running.
 
 ## TNI financial-data choices
 
@@ -171,8 +171,13 @@ an `sb_publishable_` key. Refer to the production setup above for exact domains,
 callback settings, and the checks still required on the deployed site.
 
 Active job ids are scoped to the signed-in user in localStorage. A signed-out
-user cannot restore a private job. This version does not claim durable task
-history: backend job lifecycle/storage limits still apply.
+user cannot restore a private job. Job history and watchlists persist in
+Postgres; completed Excel attachments persist in private Supabase Storage.
+Company names from the task's canonical directory snapshot lead history rows,
+with stock codes retained as secondary identifiers. Missing names fall back to
+codes. Attachment status distinguishes a pending save, a saved file, and a
+failure; only a committed upload is described as durable. See the root
+[deployment and migration instructions](../INTEGRATION.md).
 
 Existing deployments may explicitly retain `AUTH_MODE=legacy` with their
 server-only `API_TOKEN`; that compatibility mode does not provide per-user task

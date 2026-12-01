@@ -40,6 +40,7 @@ import asyncio
 import json
 import os
 import re
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -51,6 +52,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sse_starlette.sse import EventSourceResponse
 
 from .audit_mount import mount_audit_routes
+from .artifact_storage import (
+    ArtifactMissing, ArtifactUnavailable, get_artifact_storage, public_artifact, validate_metadata,
+)
 from .auth import Principal, auth_configured, auth_mode, require_user
 from .progress import interrupted_progress
 from .workbench_store import StoreUnavailable, get_store
@@ -60,6 +64,7 @@ from .runner import (
     JobNotCancellable,
     JobSpec,
     JobState,
+    job_record,
     job_summary,
     persist_job_state,
     registry,
@@ -106,26 +111,59 @@ async def store_unavailable_handler(_request, _error):
     return JSONResponse(status_code=503, content={"detail": str(StoreUnavailable())})
 
 
+@app.exception_handler(ArtifactUnavailable)
+async def artifact_unavailable_handler(_request, _error):
+    return JSONResponse(status_code=503, content={"detail": str(ArtifactUnavailable())})
+
+
+@app.exception_handler(ArtifactMissing)
+async def artifact_missing_handler(_request, _error):
+    return JSONResponse(status_code=410, content={"detail": str(ArtifactMissing())})
+
+
 def signed_in_user(principal: Principal) -> str:
     if principal.user_id is None:
         raise HTTPException(status_code=401, detail="sign in required")
     return principal.user_id
 
 
-def historical_job(job_id: str, principal: Principal) -> dict:
+def historical_record(job_id: str, principal: Principal) -> dict:
     if principal.user_id is None or not re.fullmatch(r"[0-9a-f]{32}", job_id):
         raise HTTPException(status_code=404, detail="job not found")
     record = get_store().get_job(job_id, principal.user_id)
     if not record:
         raise HTTPException(status_code=404, detail="job not found")
-    return historical_summary(record)
+    return record
+
+
+def historical_job(job_id: str, principal: Principal) -> dict:
+    return historical_summary(historical_record(job_id, principal))
+
+
+def company_names(codes: list[str]) -> dict:
+    try:
+        return stock_catalog.names(codes)
+    except CatalogUnavailable:
+        return {}
 
 
 def historical_summary(record: dict) -> dict:
     summary = {key: value for key, value in record.items() if key not in {"user_id", "instance_id"}}
+    summary["spec"] = dict(summary["spec"])
+    names = dict(summary["spec"].get("company_names", {}))
+    missing = [code for code in summary["spec"]["company_codes"] if not names.get(code)]
+    if missing:
+        names.update(company_names(missing))
+    summary["spec"]["company_names"] = names
     if summary["status"] == "interrupted":
         summary["progress"] = interrupted_progress(summary["progress"])
-    summary.update(download_available=False, history_saved=True, history_syncing=False,
+    if record.get("artifact"):
+        validate_metadata(record["artifact"], record["user_id"], record["id"])
+    summary.update(public_artifact(record))
+    if summary["status"] == "done" and summary["artifact_status"] == "none":
+        summary["artifact_status"] = "missing"
+    summary.update(download_available=summary["status"] == "done" and summary["artifact_durable"],
+                   history_saved=True, history_syncing=False,
                    result_path=None, history_length=0)
     return summary
 
@@ -134,7 +172,7 @@ def owned_job(job_id: str, principal: Principal) -> JobState:
     job = registry.get(job_id)
     if not job:
         historical_job(job_id, principal)
-        raise HTTPException(status_code=410, detail="此任务运行实例已结束，历史仍可查看，日志和下载已过期。")
+        raise HTTPException(status_code=410, detail="此任务运行实例已结束，历史与已保存附件仍可查看，实时日志已过期。")
     if job.owner_id != principal.user_id:
         # A guessed id must not disclose whether another user's job exists.
         raise HTTPException(status_code=404, detail="job not found")
@@ -328,6 +366,7 @@ async def create_job(
         financial_data_source=req.financial_data_source,
         delete_pdf=req.delete_pdf,
         save_parsed_text=req.save_parsed_text,
+        company_names=await asyncio.to_thread(company_names, req.company_codes),
     )
     try:
         job = await asyncio.to_thread(start_job, spec, owner_id=principal.user_id, loop=asyncio.get_running_loop())
@@ -346,9 +385,15 @@ async def create_job(
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str, principal: Principal = Depends(require_user)) -> dict:
     if registry.get(job_id) is None:
-        return historical_job(job_id, principal)
+        record = historical_record(job_id, principal)
+        if record["status"] == "done" and record.get("artifact") and record.get("artifact_status") != "stored":
+            try:
+                read_stored_artifact(record)
+            except ArtifactMissing:
+                pass
+        return historical_summary(record)
     job = owned_job(job_id, principal)
-    if not job.history_saved:
+    if not job.history_saved or (job.status == "done" and not job.artifact_committed):
         # Idempotently retry the trusted worker snapshot, never client data.
         persist_job_state(job)
     return {
@@ -416,12 +461,21 @@ async def stream_job(job_id: str, principal: Principal = Depends(require_user)):
 
 @app.get("/jobs/{job_id}/result")
 def download_result(job_id: str, principal: Principal = Depends(require_user)):
+    if registry.get(job_id) is None:
+        record = historical_record(job_id, principal)
+        if record["status"] != "done":
+            raise HTTPException(status_code=409, detail="job not ready")
+        return artifact_response(record)
     job = owned_job(job_id, principal)
     if job.status != "done" or not job.result_path:
         raise HTTPException(
             status_code=409, detail=f"job not ready: status={job.status}"
         )
 
+    if job.owner_id and not job.artifact_committed:
+        persist_job_state(job)
+    if job.artifact_committed:
+        return artifact_response(job_record(job))
     path = Path(job.result_path)
     if not path.exists():
         raise HTTPException(status_code=410, detail="result file missing on disk")
@@ -431,6 +485,52 @@ def download_result(job_id: str, principal: Principal = Depends(require_user)):
         filename=path.name,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+def read_stored_artifact(record: dict) -> bytes:
+    live = registry.get(record["id"])
+    if live is not None and live.owner_id != record["user_id"]:
+        raise HTTPException(status_code=404, detail="job not found")
+    # Download reconciliation and worker/GET saves share the same per-job lock;
+    # an old missing-object observation must not overwrite a repaired upload.
+    with live.persistence_lock if live else nullcontext():
+        if live:
+            record.update(job_record(live))
+        return _read_stored_artifact(record, live)
+
+
+def _read_stored_artifact(record: dict, live: JobState | None) -> bytes:
+    metadata = record.get("artifact")
+    if not metadata:
+        raise ArtifactMissing()
+    try:
+        data = get_artifact_storage().download(metadata, record["user_id"], record["id"])
+    except ArtifactMissing as exc:
+        record.update(artifact_status="missing", artifact_error=str(exc))
+        if live:
+            live.artifact_status, live.artifact_error, live.artifact_committed = "missing", str(exc), False
+        try:
+            get_store().update_artifact(record["id"], record["user_id"], metadata, "missing", str(exc))
+        except StoreUnavailable:
+            if live:
+                live.history_saved = False
+            raise
+        raise
+    if record.get("artifact_status") != "stored":
+        get_store().update_artifact(record["id"], record["user_id"], metadata, "stored")
+        record.update(artifact_status="stored", artifact_error=None)
+        if live:
+            live.artifact_status, live.artifact_error, live.artifact_committed = "stored", None, True
+    return data
+
+
+def artifact_response(record: dict) -> Response:
+    data = read_stored_artifact(record)
+    metadata = record["artifact"]
+    return Response(data, media_type=metadata["content_type"], headers={
+        "Content-Disposition": f'attachment; filename="{metadata["filename"]}"',
+        "Cache-Control": "private, no-store",
+    })
 
 
 @app.post("/jobs/{job_id}/cancel", status_code=202)

@@ -1,0 +1,128 @@
+name: workbench-release
+
+# One explicit source of production releases. The old frontend repo's Git
+# auto-builds remain disabled; a read-only check below enforces that contract.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full current main commit with successful workbench-verify CI
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: cninfo-existing-production
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require current main and successful verification for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, re, subprocess
+          sha = os.environ['SOURCE_SHA']
+          assert re.fullmatch(r'[0-9a-f]{40}', sha), 'Expected a full source SHA'
+          current = subprocess.check_output(['gh', 'api', 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/git/ref/heads/main', '--jq', '.object.sha'], text=True).strip()
+          assert current == sha, 'Release SHA must equal current main'
+          runs = json.loads(subprocess.check_output(['gh', 'run', 'list', '--repo', os.environ['GITHUB_REPOSITORY'], '--workflow', 'verify.yml', '--commit', sha, '--status', 'success', '--json', 'headSha,conclusion'], text=True))
+          assert any(run['headSha'] == sha and run['conclusion'] == 'success' for run in runs), 'Current commit needs successful verification'
+          PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install release SDK
+        run: python -m pip install -r runtime/release-tools.txt
+      - name: Verify existing Pages target and disabled old automatic builds
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: python scripts/check_pages_target.py
+      - name: Read reviewed FinAudit pin
+        id: pins
+        run: |
+          python - <<'PY'
+          import json, os, re
+          sha = json.load(open('release-lock.json'))['finaudit']['commit']
+          assert re.fullmatch(r'[0-9a-f]{40}', sha)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('finaudit_commit=' + sha + '\n')
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: kevin1000x/finaudit-agent
+          ref: ${{ steps.pins.outputs.finaudit_commit }}
+          path: .finaudit-source
+          persist-credentials: false
+      - name: Prepare exact HF runtime snapshot
+        run: |
+          python scripts/prepare_finaudit.py --source .finaudit-source
+          mkdir -p "$RUNNER_TEMP/cninfo-release"
+          python scripts/prepare_hf_release.py --output "$RUNNER_TEMP/cninfo-release/hf-stage" --manifest "$RUNNER_TEMP/cninfo-release/hf-manifest.json"
+      - name: Build production Pages assets from the same source
+        working-directory: web
+        env:
+          VITE_AUTH_MODE: supabase
+          VITE_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          test -n "$VITE_SUPABASE_URL"
+          test -n "$VITE_SUPABASE_PUBLISHABLE_KEY"
+          npm ci
+          npm run build
+          cp "$RUNNER_TEMP/cninfo-release/hf-stage/release.json" dist/release.json
+      - name: Plan and publish the verified HF snapshot (preserve settings/secrets)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python scripts/publish_hf_release.py --stage "$RUNNER_TEMP/cninfo-release/hf-stage" --manifest "$RUNNER_TEMP/cninfo-release/hf-manifest.json" --write-plan "$RUNNER_TEMP/cninfo-release/hf-plan.json"
+          python scripts/publish_hf_release.py --stage "$RUNNER_TEMP/cninfo-release/hf-stage" --manifest "$RUNNER_TEMP/cninfo-release/hf-manifest.json" --apply-plan "$RUNNER_TEMP/cninfo-release/hf-plan.json" --receipt "$RUNNER_TEMP/cninfo-release/hf-receipt.json"
+      - name: Wait for the exact HF runtime commit and anonymous checks
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python scripts/check_hf_release.py --receipt "$RUNNER_TEMP/cninfo-release/hf-receipt.json" --wait-seconds 900
+      - name: Publish to the existing Pages project and canonical domain
+        working-directory: web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.129.0 pages deploy dist --project-name cninfo-analyzer-web --branch main --commit-hash "$SOURCE_SHA"
+      - name: Verify canonical frontend release manifest
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          with urllib.request.urlopen('https://app.rgt7611lab.dpdns.org/release.json', timeout=30) as response:
+              release = json.load(response)
+          assert release['source_commit'] == os.environ['SOURCE_SHA'], 'Canonical site must serve the same source commit'
+          PY
+      - name: Preserve release evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cninfo-release-${{ inputs.source_sha }}
+          path: |
+            ${{ runner.temp }}/cninfo-release/hf-manifest.json
+            ${{ runner.temp }}/cninfo-release/hf-plan.json
+            ${{ runner.temp }}/cninfo-release/hf-receipt.json
+            ${{ runner.temp }}/cninfo-release/hf-stage/release.json
+          if-no-files-found: ignore

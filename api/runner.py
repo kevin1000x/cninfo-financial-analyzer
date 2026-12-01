@@ -32,6 +32,9 @@ from uuid import uuid4
 
 from loguru import logger
 
+from .progress import apply_report, initial_progress
+from .workbench_store import INSTANCE_ID, StoreUnavailable, get_store, now_iso
+
 
 HISTORY_CAP = 1000
 
@@ -60,6 +63,7 @@ class JobSpec:
 class JobState:
     id: str
     spec: JobSpec
+    owner_id: Optional[str] = None
     status: str = "pending"  # pending | running | done | error | cancelled
     history: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=HISTORY_CAP))
     # Total events ever published, used as the SSE `id:` source. History
@@ -81,6 +85,17 @@ class JobState:
     cancel_requested: bool = False
     # 0 or None disables the watchdog.
     timeout_seconds: Optional[float] = None
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+    rows: int = 0
+    progress: dict = field(default_factory=dict)
+    history_saved: bool = True
+    store: Any = field(default=None, repr=False)
+    persistence_lock: Any = field(default_factory=threading.Lock, repr=False)
+
+    def __post_init__(self):
+        if not self.progress:
+            self.progress = initial_progress(self.spec)
 
 
 class JobAlreadyRunning(RuntimeError):
@@ -107,19 +122,25 @@ class JobRegistry:
         self._running_id: Optional[str] = None
         self._lock = threading.Lock()
 
-    def reserve(self, spec: JobSpec) -> JobState:
+    def reserve(self, spec: JobSpec, owner_id: Optional[str] = None) -> JobState:
         with self._lock:
             if self._running_id is not None:
                 running = self._jobs.get(self._running_id)
                 if running and running.status in {"pending", "running"}:
                     raise JobAlreadyRunning(self._running_id)
-            job = JobState(id=uuid4().hex, spec=spec)
+            job = JobState(id=uuid4().hex, spec=spec, owner_id=owner_id)
             self._jobs[job.id] = job
             self._running_id = job.id
             return job
 
     def release(self, job_id: str) -> None:
         with self._lock:
+            if self._running_id == job_id:
+                self._running_id = None
+
+    def discard(self, job_id: str) -> None:
+        with self._lock:
+            self._jobs.pop(job_id, None)
             if self._running_id == job_id:
                 self._running_id = None
 
@@ -155,6 +176,45 @@ class JobRegistry:
 
 
 registry = JobRegistry()
+
+
+def job_record(job: JobState) -> dict:
+    """No local file paths, credentials, or log/trace payloads enter history."""
+    return {
+        "id": job.id, "user_id": job.owner_id, "instance_id": INSTANCE_ID,
+        "status": job.status, "created_at": job.created_at, "updated_at": job.updated_at,
+        "started_at": job.started_at, "finished_at": job.finished_at,
+        "spec": {"company_codes": job.spec.company_codes, "years": job.spec.years,
+                 "report_types": job.spec.report_types,
+                 "financial_data_source": job.spec.financial_data_source},
+        "progress": job.progress, "rows": job.rows, "error": job.error,
+    }
+
+
+def job_summary(job: JobState) -> dict:
+    summary = job_record(job)
+    summary.pop("user_id")
+    summary.pop("instance_id")
+    summary["download_available"] = bool(job.status == "done" and job.result_path and Path(job.result_path).is_file())
+    summary["history_saved"] = job.history_saved
+    summary["history_syncing"] = job.persistence_lock.locked()
+    return summary
+
+
+def persist_job_state(job: JobState) -> None:
+    if job.store is None:
+        return
+    assert job.owner_id is not None
+    # A GET retry and the worker can race. Serialize and take the snapshot only
+    # after acquiring the lock, so a slow older retry cannot overwrite 'done'.
+    with job.persistence_lock:
+        job.history_saved = False
+        try:
+            job.store.update_job(job.id, job.owner_id, job_record(job))
+            job.history_saved = True
+        except StoreUnavailable:
+            job.history_saved = False
+            logger.warning("Task history could not be saved; the next state update will retry")
 
 
 def _now_iso() -> str:
@@ -218,6 +278,19 @@ def _enqueue(loop: asyncio.AbstractEventLoop, job: JobState, payload: Dict[str, 
     """Thread-safe trigger of _publish from the worker thread.
     Silently drops events if the target loop is gone — happens during
     test teardown and on graceful shutdown."""
+    if payload.get("type") == "task_progress":
+        job.progress = apply_report(job.progress, payload.pop("report"))
+        payload["progress"] = job.progress
+    if payload.get("type") == "done":
+        job.rows = int(payload.get("rows", 0))
+    if payload.get("type") in {"status", "task_progress", "done", "error", "eof"}:
+        # EOF adds no business state. Avoid reopening a completed successful
+        # save, but give a failed terminal write one final retry.
+        if payload.get("type") != "eof" or not job.history_saved:
+            job.updated_at = now_iso()
+            persist_job_state(job)
+        payload["history_saved"] = job.history_saved
+        payload["history_syncing"] = job.persistence_lock.locked()
     if loop.is_closed():
         _stamp(job, payload)
         job.history.append(payload)
@@ -332,6 +405,21 @@ def _resolve_financial_data_csv(spec: JobSpec) -> Optional[str]:
     return _write_financial_data_csv(metrics)
 
 
+def _isolate_job_outputs(pipeline, job_id: str) -> None:
+    """Keep each user's result and working artifacts outside other job runs.
+
+    CLI exports deliberately use second-resolution names. The web layer must
+    give them a private directory before writing, not copy/rename afterward:
+    a later task could already have overwritten the earlier owner's bytes.
+    """
+    output_dir = Path(pipeline.config["output"]["results_path"]) / "jobs" / job_id
+    output_dir.mkdir(parents=True, exist_ok=False)
+    pipeline.config["output"]["results_path"] = str(output_dir)
+    pipeline.intermediate_output_path = str(output_dir / "intermediate")
+    pipeline.streaming_manifest_path = str(output_dir / "streaming_manifest.json")
+    pipeline.streaming_audit_output_path = str(output_dir / "audit")
+
+
 def run_job(job: JobState, loop: asyncio.AbstractEventLoop) -> None:
     sink_id = None
     job.status = "running"
@@ -350,6 +438,7 @@ def run_job(job: JobState, loop: asyncio.AbstractEventLoop) -> None:
 
         cookies = _load_cninfo_cookies()
         pipeline = FinancialAnalysisPipeline(cookies=cookies)
+        _isolate_job_outputs(pipeline, job.id)
         companies_csv = _write_companies_csv(job.spec.company_codes)
         financial_data_csv = _resolve_financial_data_csv(job.spec)
 
@@ -360,6 +449,7 @@ def run_job(job: JobState, loop: asyncio.AbstractEventLoop) -> None:
             financial_data_csv=financial_data_csv,
             delete_pdf=job.spec.delete_pdf,
             save_parsed_text=job.spec.save_parsed_text,
+            progress_callback=lambda report: _enqueue(loop, job, {"type": "task_progress", "report": report}),
         )
 
         job.result_path = pipeline.last_output_file
@@ -391,7 +481,7 @@ def run_job(job: JobState, loop: asyncio.AbstractEventLoop) -> None:
         registry.release(job.id)
 
 
-def start_job(spec: JobSpec) -> JobState:
+def start_job(spec: JobSpec, owner_id: Optional[str] = None, loop=None) -> JobState:
     """Reserve the single job slot, then execute the job.
 
     Default execution is an isolated worker PROCESS (spawn) so CPU-heavy
@@ -404,22 +494,40 @@ def start_job(spec: JobSpec) -> JobState:
     cross a spawn boundary).
 
     Raises JobAlreadyRunning if another job is currently active."""
-    job = registry.reserve(spec)
-    loop = asyncio.get_running_loop()
+    loop = loop or asyncio.get_running_loop()
+    job = registry.reserve(spec, owner_id=owner_id)
+    try:
+        if owner_id is not None:
+            job.store = get_store()
+            # A task is acknowledged/started only after its owner-bound record
+            # exists. A DB outage must not silently degrade to volatile jobs.
+            job.store.create_job(job_record(job))
+    except StoreUnavailable:
+        registry.discard(job.id)
+        raise
     # Resolve execution helpers via module globals so tests can monkeypatch
     # them (closure-captured references would defeat that).
     import api.runner as _self
     mode = os.environ.get("JOB_RUNNER_MODE", "process")
-    if mode == "thread":
-        thread = threading.Thread(
-            target=_self.run_job,
-            args=(job, loop),
-            name=f"job-{job.id[:8]}",
-            daemon=True,
-        )
-        thread.start()
-        return job
-    return _self.start_job_process(job, loop)
+    try:
+        if mode == "thread":
+            thread = threading.Thread(
+                target=_self.run_job,
+                args=(job, loop),
+                name=f"job-{job.id[:8]}",
+                daemon=True,
+            )
+            thread.start()
+            return job
+        return _self.start_job_process(job, loop)
+    except Exception:
+        job.status = "error"
+        job.error = "分析进程未能启动，请重新提交。"
+        job.finished_at = now_iso()
+        _enqueue(loop, job, {"type": "error", "error": job.error})
+        _enqueue(loop, job, {"type": "eof"})
+        registry.release(job.id)
+        raise
 
 
 def start_job_process(job: JobState, loop: asyncio.AbstractEventLoop) -> JobState:
@@ -440,7 +548,7 @@ def start_job_process(job: JobState, loop: asyncio.AbstractEventLoop) -> JobStat
     }
     proc = ctx.Process(
         target=run_child,
-        args=(spec_dict, send_conn),
+        args=(spec_dict, send_conn, job.id),
         name=f"job-{job.id[:8]}",
         daemon=True,
     )

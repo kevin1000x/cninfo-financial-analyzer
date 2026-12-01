@@ -1268,3 +1268,31 @@ def test_finish_work_cli_passes_confirmation_and_dry_run(monkeypatch):
         confirm_work_complete=True,
         dry_run=True
     )
+
+
+def test_streaming_emits_real_report_stages_and_distinct_outcomes(pipeline_stub, tmp_path):
+    _stub_streaming_success(pipeline_stub, tmp_path)
+    events = []
+
+    def query(code, year, report_type):
+        if code == '000002':
+            return []
+        if code == '000003':
+            raise RuntimeError('upstream unavailable')
+        return [_streaming_announcement(0)]
+
+    pipeline_stub.downloader.query_announcements = query
+    pipeline_stub.run_streaming(
+        company_codes=['000001', '000002', '000003'], years=[2023],
+        report_types=['annual'], progress_callback=events.append,
+    )
+    successful = [event for event in events if event['code'] == '000001']
+    assert [event['stage'] for event in successful] == [
+        'querying', 'downloading', 'parsing', 'analyzing', 'completed',
+    ]
+    assert successful[-1]['status'] == 'done'
+    terminal = {event['code']: event for event in events if event['status'] in {'done', 'error', 'skipped'}}
+    assert terminal['000002']['status'] == 'skipped'
+    assert terminal['000002']['stage'] == 'no_announcements'
+    assert terminal['000003']['status'] == 'error'
+    assert terminal['000003']['stage'] == 'query_error'

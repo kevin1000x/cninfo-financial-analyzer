@@ -1,5 +1,9 @@
 # CNINFO 金融文本分析器
 
+> 工作台与发布说明：[INTEGRATION.md](INTEGRATION.md)。React 前端位于 `web/`，
+> 包含 Supabase 登录、公司名称／拼音搜索、任务历史、自选清单和按用户隔离的分析任务。
+> 原站地址为 [app.rgt7611lab.dpdns.org](https://app.rgt7611lab.dpdns.org/)；发布版本以站点 `release.json` 为准。
+
 一个用于从 CNINFO（巨潮资讯网）下载、解析与分析中文公司年报的完整 Python 工具包。
 
 ---

@@ -1,0 +1,46 @@
+import type { CreateJobRequest, JobStatus, ReportTask, TaskProgress } from "./types";
+import { parseStockCodes, type Stock } from "./stocks";
+
+export const REPORT_LABELS: Record<string, string> = { annual: "年报", semi_annual: "半年报", quarterly: "季报" };
+export const STATUS_LABELS: Record<JobStatus, string> = { pending: "等待中", running: "处理中", done: "已完成", error: "失败", cancelled: "已取消", interrupted: "已中断" };
+export const TASK_LABELS: Record<ReportTask["status"], string> = { pending: "等待中", running: "处理中", done: "已完成", error: "失败", skipped: "已跳过" };
+
+export interface AnalysisDraft {
+  stocks: Stock[];
+  codesText: string;
+  yearStart: number;
+  yearEnd: number;
+  reportType: string;
+  tni: boolean;
+}
+
+export function initialDraft(): AnalysisDraft {
+  const year = new Date().getFullYear();
+  return { stocks: [], codesText: "", yearStart: year - 3, yearEnd: year - 1, reportType: "annual", tni: false };
+}
+
+export function deriveDraft(draft: AnalysisDraft) {
+  const parsed = parseStockCodes(draft.codesText);
+  const codes = [...new Set([...draft.stocks.map(stock => stock.code), ...parsed.valid])];
+  const unsupported = codes.filter(code => /^(?:4|8|92)/.test(code) || !/^[02369]\d{5}$/.test(code));
+  const yearError = !Number.isInteger(draft.yearStart) || !Number.isInteger(draft.yearEnd) || draft.yearStart < 1990 || draft.yearEnd > new Date().getFullYear() + 1
+    ? "请填写有效报告年份。" : draft.yearStart > draft.yearEnd ? "起始年份不能晚于结束年份。" : null;
+  const years = yearError ? [] : Array.from({ length: draft.yearEnd - draft.yearStart + 1 }, (_, index) => draft.yearStart + index);
+  const total = codes.length * years.length;
+  const error = parsed.invalid.length ? `不是六位代码：${parsed.invalid.slice(0, 3).join("、")}`
+    : unsupported.length ? `暂不支持这些市场代码：${unsupported.slice(0, 3).join("、")}`
+    : yearError ?? (total > 100 ? "每批最多 100 份报告，请缩小公司或年份范围。" : null);
+  const request: CreateJobRequest = { company_codes: codes, years, report_types: [draft.reportType], financial_data_source: draft.tni ? "akshare" : "none" };
+  const items: ReportTask[] = error ? [] : codes.flatMap(code => years.map(year => ({ code, year, report_type: draft.reportType, status: "pending" as const, stage: "" })));
+  return { codes, years, total, error, request, items };
+}
+
+export function isActive(status: JobStatus) { return status === "pending" || status === "running"; }
+export function progressPercent(progress?: TaskProgress): number {
+  return progress?.total ? Math.max(0, Math.min(100, Math.round(progress.done / progress.total * 100))) : 0;
+}
+export function formatDate(value?: string | null): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+}

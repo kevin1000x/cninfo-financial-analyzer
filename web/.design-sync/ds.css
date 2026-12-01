@@ -1,0 +1,68 @@
+/*
+ * design-sync CSS entry. Compiled by .design-sync/build-css.mjs through the
+ * repo's OWN vite + @tailwindcss/vite pipeline, so the shipped stylesheet is
+ * the same Tailwind build the app runs on - not a reimplementation.
+ *
+ * src/index.css carries the token layer, the fonts and `@import "tailwindcss"`.
+ */
+@import "../src/index.css";
+
+/* What Tailwind scans for class names: the app itself, plus the authored
+   preview compositions (written after this file, hence the explicit path). */
+@source "../src";
+@source "./previews";
+
+/*
+ * SAFELIST. Everything above only compiles classes that ALREADY appear in this
+ * repo - about 210 of them. But this bundle is consumed by an agent writing NEW
+ * screens, and a class that was never compiled is silently dead: the markup
+ * looks right and renders unstyled. So the layout/typography/colour vocabulary
+ * a new screen needs is compiled in explicitly, bound to this DS's own scales
+ * and semantic tokens (no raw palette colours - those are not the design language).
+ */
+@source inline("{sm:,md:,lg:,}{flex,inline-flex,grid,block,inline-block,hidden,relative,absolute,sticky}");
+@source inline("{sm:,md:,lg:,}flex-{row,col,wrap,nowrap,1,none,shrink-0}");
+@source inline("{sm:,md:,lg:,}grid-cols-{1,2,3,4,5,6,12}");
+@source inline("col-span-{1,2,3,4,6,12}");
+@source inline("items-{start,center,end,baseline,stretch}");
+@source inline("justify-{start,center,end,between,around}");
+@source inline("self-{start,center,end,stretch}");
+
+@source inline("{sm:,md:,lg:,}gap-{0.5,1,1.5,2,2.5,3,3.5,4,5,6,8,10,12}");
+@source inline("gap-{x,y}-{1,1.5,2,3,4,6,8}");
+@source inline("{sm:,md:,lg:,}{p,px,py,pt,pr,pb,pl}-{0,0.5,1,1.5,2,2.5,3,3.5,4,5,6,8,10,12}");
+@source inline("{m,mx,my,mt,mr,mb,ml}-{0,0.5,1,1.5,2,2.5,3,4,5,6,8,10,12,auto}");
+@source inline("space-{x,y}-{1,1.5,2,3,4,6,8}");
+
+@source inline("{w,h}-{4,5,6,7,8,9,10,12,16,20,full,auto,px}");
+@source inline("size-{4,5,6,7,8,10,12}");
+@source inline("{min-w,min-h}-0");
+@source inline("max-w-{xs,sm,md,lg,xl,2xl,3xl,4xl,5xl,6xl,full,none}");
+@source inline("{w,h}-screen");
+@source inline("overflow-{auto,hidden,x-auto,y-auto}");
+@source inline("shrink-0 grow basis-0 basis-64");
+
+@source inline("text-{xs,sm,base,lg,xl,2xl,3xl,4xl}");
+@source inline("font-{normal,medium,semibold,bold}");
+@source inline("leading-{none,tight,snug,normal,relaxed,loose}");
+@source inline("tracking-{tight,normal,wide,wider,widest}");
+@source inline("text-{left,center,right}");
+@source inline("{truncate,uppercase,lowercase,capitalize,italic,underline,tabular-nums,text-balance,text-pretty,break-words,whitespace-nowrap,whitespace-pre-wrap,line-through}");
+@source inline("font-{sans,mono}");
+
+/* Semantic colours only - the DS's own tokens, not the raw palette. */
+@source inline("{hover:,}bg-{canvas,surface,surface-2,accent,accent-soft,transparent}");
+@source inline("{hover:,}text-{fg,fg-2,fg-3,fg-4,accent,accent-fg}");
+@source inline("{hover:,focus-visible:,}border-{border,border-strong,accent,transparent}");
+@source inline("border{,-t,-r,-b,-l}{,-0,-2}");
+@source inline("border-{solid,dashed}");
+@source inline("rounded{,-sm,-md,-lg,-xl,-2xl,-full}");
+@source inline("divide-{x,y}");
+
+@source inline("opacity-{0,50,60,70,80,90,100}");
+@source inline("shadow-{none,sm}");
+@source inline("transition{,-colors,-opacity,-transform}");
+@source inline("duration-{100,150,200,300}");
+@source inline("ease-{linear,in,out,in-out,out-expo}");
+@source inline("{cursor-pointer,cursor-not-allowed,pointer-events-none,select-none,touch-manipulation,sr-only,list-none}");
+@source inline("{disabled:,}opacity-{50,60}");

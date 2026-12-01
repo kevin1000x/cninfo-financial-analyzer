@@ -13,5 +13,5 @@ create table public.parsed_reports (
 
 alter table public.parsed_reports enable row level security;
 
-revoke all on table public.parsed_reports from anon, authenticated;
+revoke all on table public.parsed_reports from public, anon, authenticated;
 grant select, insert, update, delete on table public.parsed_reports to service_role;

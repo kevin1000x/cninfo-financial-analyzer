@@ -1,396 +1,137 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import type { JobEvent, JobStatus } from "@/lib/types";
-import { ApiError, cancelJob, streamJob } from "@/lib/api";
+import { memo, useEffect, useRef, useState } from "react";
+import type { JobEvent, JobSnapshot, JobStatus, ReportTask } from "@/lib/types";
+import type { Stock } from "@/lib/stocks";
+import { cancelJob, downloadResult, getJob, streamJob } from "@/lib/api";
 import { advanceEventId } from "@/lib/sse";
-import { cn } from "@/lib/utils";
-import { Button, Chip } from "@/components/ui";
+import { isActive, progressPercent, REPORT_LABELS, STATUS_LABELS, TASK_LABELS } from "@/lib/workbench";
+import { Button, Chip } from "./ui";
 
 interface Props {
-  jobId: string;
-  onTerminal(status: "done" | "error", payload: JobEvent): void;
+  snapshot: JobSnapshot | null;
+  preview: ReportTask[];
+  stocks: Stock[];
+  onTerminal(): void;
+  onReset(): void;
 }
 
-interface RenderEvent {
-  key: number;
-  event: JobEvent;
-}
-
-const PHASE_RE = /PHASE\s+(\d+):\s*(.+)/;
-const SEPARATOR_RE = /^={5,}$/;
-// Streaming engine's per-task marker: "[1/3] 600519 / 2023 / annual"
-const TASK_LINE_RE = /^\[(\d+)\/(\d+)\]\s*(.+)/;
-// Markers that the per-task loop has ended and export/save has begun.
-const EXPORT_SEEN_RE =
-  /Streaming task tally|Manifest:|Saved intermediate|PHASE 5|STREAMING PIPELINE COMPLETE/;
-
-const STAGES = [{ name: "接收任务" }, { name: "逐份处理" }, { name: "汇总导出" }];
-
-const STATUS_LABELS: Record<JobStatus, string> = {
-  pending: "等待中",
-  running: "运行中",
-  done: "已完成",
-  error: "失败",
-  cancelled: "已取消",
-};
-
-const STATUS_TONES = {
-  pending: "neutral",
-  running: "accent",
-  done: "success",
-  error: "danger",
-  cancelled: "neutral",
-} as const;
-
-// The parent renders this component with `key={jobId}`, so a job change
-// remounts and re-initializes state. That means the SSE-open effect below
-// can stay reset-free — it never has to clear out a previous job's events.
-export function StreamView({ jobId, onTerminal }: Props) {
-  const [events, setEvents] = useState<RenderEvent[]>([]);
-  const [status, setStatus] = useState<JobStatus>("pending");
-  const [streamError, setStreamError] = useState<string | null>(null);
-  const [cancelling, setCancelling] = useState(false);
-  const [cancelError, setCancelError] = useState<string | null>(null);
-  const [elapsed, setElapsed] = useState(0);
-  const seq = useRef(0);
-  // Watermark for SSE dedupe. Scoped to the component instance, which is
-  // scoped to the job (the parent renders with `key={jobId}`), so it survives
-  // the reconnects it has to filter and resets with the job it belongs to.
-  const lastEventId = useRef(0);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const pinnedRef = useRef(true);
-
+// The selected report rows are the focal point. The three-stage rail and dark
+// terminal are supporting layers. Rows use server task_progress only; a draft
+// uses explicitly labelled unsubmitted rows, never invented completion data.
+export function StreamView({ snapshot, preview, stocks, onTerminal, onReset }: Props) {
+  const [job, setJob] = useState(snapshot);
+  const [events, setEvents] = useState<Array<{ key: number; event: JobEvent }>>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [connection, setConnection] = useState<string | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [snapshotPending, setSnapshotPending] = useState(false);
+  const [busy, setBusy] = useState<"cancel" | "download" | "sync" | null>(null);
+  const [clearedThrough, setClearedThrough] = useState(-1);
+  const sequence = useRef(0);
+  const watermark = useRef(0);
+  const logRef = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  const jobId = snapshot?.id;
+  const initialStatus = snapshot?.status;
   useEffect(() => {
+    if (!jobId || !initialStatus || !isActive(initialStatus)) return;
     const controller = new AbortController();
-    const push = (event: JobEvent) => {
-      setEvents(prev => [...prev, { key: seq.current++, event }]);
+    let refreshing = false;
+    const refresh = () => {
+      if (refreshing) return;
+      refreshing = true;
+      setSnapshotPending(true);
+      void getJob(jobId, controller.signal).then(snapshot => {
+        if (!controller.signal.aborted) { setJob(snapshot); setSnapshotError(null); }
+      }).catch(() => {
+        if (!controller.signal.aborted) setSnapshotError("任务已结束，但结果文件状态尚未确认。请重新读取状态。");
+      }).finally(() => { refreshing = false; if (!controller.signal.aborted) setSnapshotPending(false); });
+      onTerminal();
     };
     void streamJob(jobId, controller.signal, raw => {
-      const nextId = advanceEventId(raw.id, lastEventId.current);
-      if (nextId === null) return;
-      lastEventId.current = nextId;
-      try {
-        const data = JSON.parse(raw.data) as JobEvent;
-        push(data);
-        if (data.type === "status") setStatus(data.status as JobStatus);
-        if (data.type === "done") { setStatus("done"); onTerminal("done", data); }
-        if (data.type === "error") { setStatus("error"); onTerminal("error", data); }
-        if (data.type === "eof") return false;
-      } catch {
-        push({ type: "log", level: "WARN", message: `无法解析 ${raw.event} 事件`, module: "frontend", ts: new Date().toISOString() });
+      const next = advanceEventId(raw.id, watermark.current);
+      if (next === null) return;
+      watermark.current = next;
+      let event: JobEvent;
+      try { event = JSON.parse(raw.data) as JobEvent; }
+      catch { return; }
+      if (typeof event.history_saved === "boolean") setJob(previous => previous ? { ...previous, history_saved: event.history_saved, history_syncing: event.history_syncing ?? false } : previous);
+      if (event.type === "task_progress") {
+        setJob(previous => previous ? { ...previous, progress: event.progress } : previous);
+      } else if (event.type === "status") {
+        const status = event.status as JobStatus;
+        if (status in STATUS_LABELS) {
+          setJob(previous => previous ? { ...previous, status } : previous);
+          if (!isActive(status)) refresh();
+        }
+      } else if (event.type === "done") {
+        setJob(previous => previous ? { ...previous, status: "done", rows: event.rows, result_path: event.result_path } : previous);
+        refresh();
+      } else if (event.type === "error") {
+        setJob(previous => previous ? { ...previous, status: "error", error: event.error } : previous);
+        refresh();
       }
-    }, setStreamError).catch(error => {
-      if (!controller.signal.aborted) setStreamError(error instanceof Error ? error.message : "无法连接任务事件流。");
-    });
+      if (event.type === "log" || event.type === "done" || event.type === "error") {
+        const entry = { key: sequence.current++, event };
+        setEvents(previous => [...previous, entry].slice(-1000));
+      }
+      if (event.type === "eof") return false;
+    }, setConnection).catch(err => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "无法连接任务进度，请刷新重试。"); });
     return () => controller.abort();
-  }, [jobId, onTerminal]);
-
-  const active = status === "pending" || status === "running";
-
-  // Elapsed timer: ticks while the job runs, freezes on the terminal state.
+  }, [jobId, initialStatus, onTerminal]);
   useEffect(() => {
-    if (!active) return;
-    const timer = window.setInterval(
-      () => setElapsed((s) => s + 1),
-      1000,
-    );
-    return () => window.clearInterval(timer);
-  }, [active]);
-
-  // Auto-scroll follows the stream only while the user is at the bottom;
-  // scrolling up to inspect history stops the yanking until they return.
-  useEffect(() => {
-    const el = containerRef.current;
-    if (el && pinnedRef.current) el.scrollTop = el.scrollHeight;
+    if (logRef.current && pinned.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [events.length]);
 
-  const { taskProgress } = useMemo(() => {
-    let k = 0;
-    let total = 0;
-    let current = "";
-    for (const { event } of events) {
-      if (event.type !== "log") continue;
-      const t = event.message.match(TASK_LINE_RE);
-      if (t) {
-        k = Number(t[1]);
-        total = Number(t[2]);
-        current = t[3].trim();
-      }
-    }
-    return { taskProgress: { k, total, current } };
-  }, [events]);
-
-  const exportSeen = useMemo(
-    () =>
-      events.some(
-        ({ event }) =>
-          event.type === "log" && EXPORT_SEEN_RE.test(event.message),
-      ),
-    [events],
-  );
-
-  // The streaming engine interleaves download/parse/analyze per task, so the
-  // honest track is: accept → process k/N → export. Reach marks the furthest
-  // stage the job has entered; a settled job has reached all of them.
-  const failed = status === "error" || status === "cancelled";
-  const reach =
-    status === "done" ? 3 : taskProgress.total > 0 ? (exportSeen ? 3 : 2) : 1;
-
-  const handleCancel = async () => {
-    setCancelling(true);
-    setCancelError(null);
+  const active = !!job && isActive(job.status);
+  const items = job ? job.progress?.items ?? [] : preview;
+  const total = job?.progress?.total ?? (job ? 0 : preview.length);
+  const settled = job?.progress?.done ?? 0;
+  const percentage = progressPercent(job?.progress);
+  const reach = !job ? 0 : job.status === "done" ? 3 : job.status === "pending" ? 0 : total > 0 && settled === total ? 2 : 1;
+  const visibleEvents = events.filter(item => item.key > clearedThrough);
+  async function action(kind: "cancel" | "download" | "sync") {
+    if (!job) return;
+    setBusy(kind); setError(null);
     try {
-      await cancelJob(jobId);
-      // Nothing to update: the terminal `cancelled` status arrives over the
-      // open SSE stream, and setting it here would race that event.
-    } catch (err) {
-      setCancelError(
-        err instanceof ApiError
-          ? `取消被拒绝（${err.status}）：任务可能已经结束`
-          : "取消请求失败",
-      );
-    } finally {
-      setCancelling(false);
-    }
-  };
-
-  return (
-    <div className="overflow-hidden rounded-[10px] border border-border bg-surface shadow-[var(--shadow-panel)]">
-      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border px-4 py-3">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <Chip
-            tone={STATUS_TONES[status]}
-            dot
-            pulse={status === "running"}
-            aria-live="polite"
-          >
-            {STATUS_LABELS[status]}
-          </Chip>
-          <span className="font-mono text-xs text-fg-4" title={jobId}>
-            {jobId.slice(0, 8)}
-          </span>
-          <span className="font-mono text-xs text-fg-4 tabular-nums">
-            {formatElapsed(elapsed)}
-          </span>
-          <span className="font-mono text-xs text-fg-4 tabular-nums">
-            {events.length} 条事件
-          </span>
-        </div>
-        <div className="flex items-center gap-3">
-          {streamError && (
-            <span className="text-xs text-red-600 dark:text-red-400">
-              {streamError}
-            </span>
-          )}
-          {cancelError && (
-            <span className="text-xs text-amber-700 dark:text-amber-400">
-              {cancelError}
-            </span>
-          )}
-          {active && (
-            <Button
-              variant="danger-ghost"
-              size="sm"
-              onClick={() => void handleCancel()}
-              disabled={cancelling}
-            >
-              {cancelling ? "取消中…" : "取消任务"}
-            </Button>
-          )}
-        </div>
-      </header>
-
-      <ol
-        aria-label="任务进度"
-        className="flex items-center gap-2 border-b border-border px-4 py-3"
-      >
-        {STAGES.map((stage, i) => {
-          const n = i + 1;
-          const done = n < reach || status === "done";
-          const current = !failed && status !== "done" && n === reach;
-          const stalled = failed && n === reach;
-          return (
-            <li
-              key={stage.name}
-              aria-current={current ? "step" : undefined}
-              className={cn(
-                "flex items-center gap-2",
-                i < STAGES.length - 1 && "flex-1",
-              )}
-            >
-              <span className="flex items-center gap-1.5">
-                <span
-                  className={cn(
-                    "grid h-5 w-5 shrink-0 place-items-center rounded-full border font-mono text-[10px] tabular-nums",
-                    "transition-colors duration-200 ease-out-expo",
-                    done && "border-transparent bg-accent text-accent-fg",
-                    current && "border-accent text-accent ring-2 ring-accent/20",
-                    !done && !current && "border-border text-fg-4",
-                  )}
-                >
-                  {done ? "✓" : n}
-                </span>
-                <span
-                  className={cn(
-                    "text-xs whitespace-nowrap",
-                    current ? "font-medium text-fg" : done ? "text-fg-2" : "text-fg-4",
-                    stalled && "text-red-600 dark:text-red-400",
-                  )}
-                >
-                  {stage.name}
-                </span>
-                {n === 2 && taskProgress.total > 0 && (
-                  <span className="font-mono text-[10px] text-fg-3 tabular-nums">
-                    {taskProgress.k}/{taskProgress.total}
-                  </span>
-                )}
-              </span>
-              {i < STAGES.length - 1 && (
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "h-px flex-1 transition-colors duration-200 ease-out-expo",
-                    n < reach || status === "done" ? "bg-accent/40" : "bg-border",
-                  )}
-                />
-              )}
-            </li>
-          );
-        })}
-      </ol>
-
-      {status === "running" && taskProgress.current && !exportSeen && (
-        <div className="flex items-center gap-2 border-b border-border px-4 py-2 text-xs text-fg-3">
-          <span
-            aria-hidden="true"
-            className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent"
-          />
-          正在处理
-          <span className="font-mono text-fg-2">{taskProgress.current}</span>
-        </div>
-      )}
-
-      <div
-        ref={containerRef}
-        role="log"
-        aria-live="off"
-        aria-label="任务日志"
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          pinnedRef.current =
-            el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-        }}
-        className="log-scroll max-h-[55vh] overflow-y-auto overscroll-contain bg-zinc-950 px-3 py-3 font-mono text-xs leading-relaxed"
-      >
-        {events.length === 0 && (
-          <div className="flex items-center justify-center gap-2 py-10 text-zinc-500">
-            <span
-              aria-hidden="true"
-              className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"
-            />
-            连接中，正在回放历史事件…
-          </div>
-        )}
-        {events.map(({ key, event }) => (
-          <EventRow key={key} event={event} />
-        ))}
+      if (kind === "download") await downloadResult(job.id);
+      else if (kind === "sync") { setJob(await getJob(job.id)); setSnapshotError(null); }
+      else await cancelJob(job.id);
+    } catch (err) { setError(err instanceof Error ? err.message : "操作失败，请重试。"); }
+    finally { setBusy(null); }
+  }
+  return <section className="workbench-panel task-workspace" aria-label="任务工作区">
+    <div className="panel-heading"><h2>任务进度</h2><div className="flex items-center gap-2">{job ? <Chip tone={job.status === "error" ? "danger" : active ? "accent" : "neutral"} dot pulse={active}>{STATUS_LABELS[job.status]}</Chip> : <span className="eyebrow">{preview.length ? "配置预览 · 尚未提交" : "等待开始"}</span>}{job && <Button size="sm" variant="ghost" onClick={onReset} disabled={active}>新分析</Button>}</div></div>
+    <ol className="task-stepper" aria-label="分析阶段">{["接收任务", "逐份处理", "汇总导出"].map((label, index) => <li key={label} className={index < reach ? "is-done" : job && index === reach && active ? "is-current" : ""} aria-current={job && index === reach && active ? "step" : undefined}><span className="step-marker">{index < reach ? "✓" : index + 1}</span><span>{label}</span></li>)}</ol>
+    <div className="progress-summary" aria-live="polite"><div className="progress-track" role="progressbar" aria-label="已处理报告" aria-valuemin={0} aria-valuemax={total || 1} aria-valuenow={settled}><span style={{ width: `${percentage}%` }} /></div><span>{job ? `${settled} / ${total}` : `${total} 份报告`}</span></div>
+    {job?.progress && settled > 0 && <p className="px-5 pb-3 text-[11px] text-fg-3">已处理 {settled} 份 · 成功 {job.progress.succeeded} · 失败 {job.progress.failed} · 跳过 {job.progress.items.filter(item => item.status === "skipped").length}</p>}
+    {job?.history_saved === false && job.history_syncing && <div className="mx-5 mb-4 flex items-center justify-between gap-2 rounded border border-border bg-surface-2 px-3 py-2 text-xs text-fg-2"><p role="status">正在同步历史…</p><Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "读取中…" : "刷新同步状态"}</Button></div>}
+    {job?.history_saved === false && !job.history_syncing && <div className="mx-5 mb-4 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800"><p role="alert">历史同步失败。请保留当前页面，并及时下载可用结果；任务尚未确认保存到云端。</p><Button size="sm" variant="ghost" className="mt-1" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "同步中…" : "重试同步"}</Button></div>}
+    <div className="report-table-wrap"><table className="research-table"><caption className="sr-only">{job ? "当前批次逐份报告状态" : "当前配置预览，未开始执行"}</caption><thead><tr><th>公司名称</th><th>报告期</th><th>类型</th><th>状态</th><th>处理阶段</th></tr></thead><tbody>
+      {items.map(item => <tr key={`${item.code}-${item.year}-${item.report_type}`}><td><span className="company-name">{stocks.find(stock => stock.code === item.code)?.name ?? item.code}</span><span className="table-meta font-mono">{item.code}</span></td><td className="font-mono">{item.year}</td><td>{REPORT_LABELS[item.report_type] ?? item.report_type}</td><td><span className={`row-status ${job ? `status-${item.status}` : ""}`}><span aria-hidden="true">{!job ? "·" : item.status === "done" ? "✓" : item.status === "error" ? "!" : item.status === "running" ? "◌" : "·"}</span>{job ? TASK_LABELS[item.status] : "未提交"}</span></td><td className="stage-cell" title={item.error}>{job ? stageLabel(item.stage) : "配置预览"}{item.error && <span className="table-meta text-red-700">{item.error}</span>}</td></tr>)}
+      {!items.length && <tr><td colSpan={5}><div className="workspace-empty"><svg aria-hidden="true" viewBox="0 0 48 48"><path d="M13 7h16l7 7v27H13zM28 7v9h8M19 24h11M19 30h11" /></svg><h3>{job ? "尚无逐份处理记录" : "你的下一份研究，从这里开始"}</h3><p>{job ? "任务记录已保存；本批次尚未提供逐份报告状态。" : "在左侧找到公司并选择报告期，这里会展示待分析的报告。"}</p></div></td></tr>}
+    </tbody></table></div>
+    {job && <div className="task-actions"><div><span className="font-mono text-xs text-fg-3">批次 {job.id.slice(0, 8)}</span>{job.rows !== undefined && !active && <span className="ml-3 text-xs text-fg-2">{job.rows} 条观测值</span>}</div><div className="flex gap-2">{active && <Button variant="danger-ghost" size="sm" disabled={busy !== null} onClick={() => void action("cancel")}>{busy === "cancel" ? "取消中…" : "取消任务"}</Button>}{job.status === "done" && <Button variant="primary" size="sm" disabled={!job.download_available || busy !== null || snapshotPending || !!snapshotError} onClick={() => void action("download")}>{busy === "download" ? "下载中…" : snapshotPending ? "确认结果…" : snapshotError || job.download_available === undefined ? "结果状态待确认" : job.download_available ? "下载 xlsx" : "附件不可用"}</Button>}</div></div>}
+    {snapshotError && <div className="mx-5 mb-3 text-xs leading-relaxed text-fg-2"><p role="alert">{snapshotError}</p><Button size="sm" className="mt-2" disabled={busy !== null} onClick={() => void action("sync")}>{busy === "sync" ? "读取中…" : "重新读取状态"}</Button></div>}
+    {job?.status === "done" && job.download_available === false && !snapshotError && !snapshotPending && <p className="px-5 pb-3 text-xs text-fg-3">该批次已完成，结果文件当前不可用。历史记录仍保留，可重新运行分析。</p>}
+    {job?.error && <p role="alert" className="mx-5 mb-3 text-xs leading-relaxed text-red-700">{job.error}</p>}
+    {error && <p role="alert" className="mx-5 mb-3 text-xs leading-relaxed text-red-700">{error}</p>}
+    {connection && <p role="status" className="mx-5 mb-3 text-xs text-fg-3">{connection}</p>}
+    <section className="terminal" aria-label="处理记录"><header><h3><span className={active ? "terminal-indicator active" : "terminal-indicator"} />处理记录</h3><button type="button" disabled={!visibleEvents.length} onClick={() => setClearedThrough(sequence.current - 1)}>清空显示</button></header>
+      <div ref={logRef} className="terminal-body log-scroll" onScroll={event => { const element = event.currentTarget; pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24; }}>
+        {!visibleEvents.length && <div className="terminal-empty"><span className="terminal-prompt" aria-hidden="true">›</span><div>{!job ? "等待创建分析任务" : active ? "连接中，正在读取任务事件…" : clearedThrough >= 0 ? "当前显示已清空" : "这是已保存的任务记录"}<p>{!job ? "处理开始后，公告获取、文本解析与导出记录将显示在这里。" : active ? "进度以服务端实际处理为准。" : "历史状态已保留；此处仅显示本次连接收到的事件。"}</p></div></div>}
+        {visibleEvents.map(({ key, event }) => <EventRow key={key} event={event} />)}
       </div>
-    </div>
-  );
+    </section>
+  </section>;
 }
 
-function formatElapsed(totalSeconds: number): string {
-  const h = Math.floor(totalSeconds / 3600);
-  const m = Math.floor((totalSeconds % 3600) / 60);
-  const s = totalSeconds % 60;
-  const mm = String(m).padStart(2, "0");
-  const ss = String(s).padStart(2, "0");
-  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+function stageLabel(stage: string): string {
+  const labels: Record<string, string> = { pending: "等待处理", querying: "查询公告", download: "获取公告", downloading: "获取公告", parse: "解析 PDF", parsing: "解析 PDF", analyze: "文本分析", analyzing: "文本分析", analyzing_cached: "分析缓存文本", export: "汇总导出", completed: "处理完成", no_announcements: "无匹配公告", query_error: "公告查询失败", cached_result: "已有分析结果", download_error: "下载失败", parse_error: "解析失败", no_mda: "未找到分析章节", process_error: "处理失败", done: "处理完成", error: "处理失败", skipped: "已跳过" };
+  return labels[stage] ?? (stage || "—");
 }
-
-const PHASE_NAMES: Record<string, string> = {
-  "1": "下载公告",
-  "2": "解析 PDF",
-  "3": "文本分析",
-  "4": "TNI 指标",
-  "5": "保存结果",
-};
-
-// Memoized: a long job appends hundreds of events, and each append re-renders
-// the parent. Existing rows must not re-execute their render for every append.
 const EventRow = memo(function EventRow({ event }: { event: JobEvent }) {
-  if (event.type === "log") {
-    const phaseMatch = event.message.match(PHASE_RE);
-    const isSeparator = SEPARATOR_RE.test(event.message);
-    if (isSeparator) {
-      return <div className="my-1.5 border-t border-zinc-800/80" />;
-    }
-    if (phaseMatch) {
-      const zh = PHASE_NAMES[phaseMatch[1]];
-      return (
-        <div className="my-2 flex items-center gap-2 text-emerald-400">
-          <span aria-hidden="true">▸</span>
-          <span className="font-semibold">
-            PHASE {phaseMatch[1]}
-            {zh && <span className="ml-2 font-medium text-zinc-400">{zh}</span>}
-          </span>
-          <span className="h-px flex-1 bg-zinc-800/80" aria-hidden="true" />
-        </div>
-      );
-    }
-    return (
-      <div
-        className={cn(
-          "flex gap-2 py-px animate-log-in",
-          event.level === "WARNING" && "text-amber-400",
-          event.level === "ERROR" && "text-red-400",
-          event.level !== "WARNING" &&
-            event.level !== "ERROR" &&
-            "text-zinc-400",
-        )}
-      >
-        <span className="shrink-0 text-zinc-600 tabular-nums">
-          {formatTs(event.ts)}
-        </span>
-        <span className="shrink-0 text-zinc-600">
-          [{event.module}]
-        </span>
-        <span className="min-w-0 break-words text-zinc-300">
-          {event.message}
-        </span>
-      </div>
-    );
-  }
-  if (event.type === "status") {
-    return (
-      <div className="py-px text-zinc-500 animate-log-in">
-        ● status → {event.status}
-      </div>
-    );
-  }
-  if (event.type === "done") {
-    return (
-      <div className="py-1 font-medium text-emerald-400 animate-log-in">
-        ✓ done — rows={event.rows}, result={event.result_path}
-      </div>
-    );
-  }
-  if (event.type === "error") {
-    return (
-      <div className="py-1 font-medium text-red-400 animate-log-in">
-        ✕ error — {event.error}
-      </div>
-    );
-  }
+  if (event.type === "log") return <div className={`terminal-line ${event.level === "ERROR" ? "log-error" : event.level === "WARNING" || event.level === "WARN" ? "log-warn" : ""}`}><time>{new Date(event.ts).toLocaleTimeString("zh-CN", { hour12: false })}</time><span>{event.message}</span></div>;
+  if (event.type === "done") return <div className="terminal-line log-success">✓ 分析完成 · {event.rows} 条观测值</div>;
+  if (event.type === "error") return <div className="terminal-line log-error">! {event.error}</div>;
   return null;
 });
-
-function formatTs(ts: string): string {
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "--:--:--";
-  return d.toLocaleTimeString("zh-CN", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}

@@ -3,6 +3,7 @@
 #   docker build -t cninfo-analyzer .
 #   docker run -p 7860:7860 \
 #     -e SUPABASE_URL=... -e SUPABASE_PUBLISHABLE_KEY=... \
+#     -e SUPABASE_SERVICE_ROLE_KEY=... \
 #     -e FINAUDIT_API_TOKEN=... \
 #     cninfo-analyzer
 #

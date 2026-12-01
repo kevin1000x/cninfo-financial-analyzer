@@ -112,6 +112,7 @@ def run_child(spec_dict: dict, conn, job_id: str) -> None:
                 financial_data_csv=financial_data_csv,
                 delete_pdf=spec.delete_pdf,
                 save_parsed_text=spec.save_parsed_text,
+                progress_callback=lambda report: _send(conn, {"type": "task_progress", "report": report}),
             )
 
             result_path = pipeline.last_output_file

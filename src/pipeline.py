@@ -15,7 +15,7 @@ import hashlib
 import shutil
 import pandas as pd
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from datetime import datetime
 from loguru import logger
 
@@ -1073,7 +1073,8 @@ class FinancialAnalysisPipeline:
                       financial_data_csv: Optional[str] = None,
                       delete_pdf: bool = True,
                       save_parsed_text: bool = True,
-                      resume: bool = False) -> pd.DataFrame:
+                      resume: bool = False,
+                      progress_callback: Optional[Callable[[Dict], None]] = None) -> pd.DataFrame:
         """
         Run the pipeline in streaming mode: process one PDF at a time.
 
@@ -1100,6 +1101,7 @@ class FinancialAnalysisPipeline:
             financial_data_csv: Path to financial data CSV
             delete_pdf: Delete PDF after analysis (default True)
             save_parsed_text: Save parsed text files (default True)
+            progress_callback: Structured server-side report status updates.
             resume: Reuse tasks an earlier run recorded as ok, and start from
                 its results. Off by default so a resubmitted web job is a fresh
                 run rather than a no-op against a stale ledger.
@@ -1166,9 +1168,11 @@ class FinancialAnalysisPipeline:
                     if manifest.is_done(key):
                         skipped += 1
                         logger.info("  Already ok in manifest, skipping")
+                        self._notify_progress(progress_callback, stock_code, year, report_type, "done", "cached_result")
                         continue
 
                     # Step 1: Query announcements
+                    self._notify_progress(progress_callback, stock_code, year, report_type, "running", "querying")
                     try:
                         announcements = self.downloader.query_announcements(
                             stock_code, year, report_type
@@ -1180,12 +1184,16 @@ class FinancialAnalysisPipeline:
                         logger.error(f"  Announcement query failed: {e}")
                         manifest.record(key, 'query_error',
                                         error=f"{type(e).__name__}: {e}")
+                        self._notify_progress(progress_callback, stock_code, year, report_type,
+                                              "error", "query_error", str(e))
                         continue
 
                     if not announcements:
                         logger.warning(f"No announcements found for "
                                        f"{stock_code} ({year} {report_type})")
                         manifest.record(key, 'no_announcements')
+                        self._notify_progress(progress_callback, stock_code, year, report_type,
+                                              "skipped", "no_announcements")
                         continue
 
                     # Process first matching announcement (the main report)
@@ -1199,7 +1207,13 @@ class FinancialAnalysisPipeline:
                             delete_pdf=delete_pdf,
                             save_parsed_text=save_parsed_text,
                             manifest=manifest,
+                            progress_callback=progress_callback,
                         )
+                        entry = manifest.entries.get(key, {})
+                        self._notify_progress(progress_callback, stock_code, year, report_type,
+                                              "done" if result else "error",
+                                              "completed" if result else entry.get("status", "process_error"),
+                                              entry.get("error"))
                         if result:
                             all_results.append(result)
 
@@ -1239,6 +1253,20 @@ class FinancialAnalysisPipeline:
         logger.info("=" * 60)
 
         return final_results
+
+    @staticmethod
+    def _notify_progress(callback, code, year, report_type, status, stage, error=None):
+        if callback is None:
+            return
+        report = {"code": code, "year": year, "report_type": report_type,
+                  "status": status, "stage": stage}
+        if error:
+            report["error"] = str(error)[:1000]
+        try:
+            callback(report)
+        except Exception:
+            # Observability must never change a report's financial result.
+            logger.warning("Report progress subscriber unavailable")
 
     def _analyze_from_cached_parse(self,
                                    stock_code: str,
@@ -1287,7 +1315,8 @@ class FinancialAnalysisPipeline:
                                announcement: Dict,
                                delete_pdf: bool,
                                save_parsed_text: bool,
-                               manifest: StreamingManifest) -> Optional[Dict]:
+                               manifest: StreamingManifest,
+                               progress_callback: Optional[Callable[[Dict], None]] = None) -> Optional[Dict]:
         """
         Process a single report: download → parse → analyze → cleanup.
 
@@ -1311,6 +1340,7 @@ class FinancialAnalysisPipeline:
             logger.info(f"  Parse cache hit: "
                         f"{announcement.get('announcementTitle', 'report')} "
                         f"({cache_key})")
+            self._notify_progress(progress_callback, stock_code, year, report_type, "running", "analyzing_cached")
             cached_analysis = self._analyze_from_cached_parse(
                 stock_code, year, report_type, announcement, cached
             )
@@ -1336,6 +1366,7 @@ class FinancialAnalysisPipeline:
 
         try:
             # Step 2: Download
+            self._notify_progress(progress_callback, stock_code, year, report_type, "running", "downloading")
             logger.info(f"  Downloading: {filename}")
             success = self.downloader.download_one_sync(url, save_path)
             if not success:
@@ -1344,6 +1375,7 @@ class FinancialAnalysisPipeline:
                 return None
 
             # Step 3: Parse
+            self._notify_progress(progress_callback, stock_code, year, report_type, "running", "parsing")
             logger.info(f"  Parsing: {filename}")
             # Tables off: select_analysis_text only reads text/mda_text, so the
             # table engine would burn most of the parse time and write CSVs into
@@ -1382,6 +1414,7 @@ class FinancialAnalysisPipeline:
                 manifest.record(key, 'no_text', analysis_text_source=text_source)
                 return None
 
+            self._notify_progress(progress_callback, stock_code, year, report_type, "running", "analyzing")
             logger.info(f"  Analyzing: {len(text)} characters")
             analysis = self.analyzer.analyze_text(text, save_path)
 

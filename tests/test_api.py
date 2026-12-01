@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -132,6 +133,12 @@ def client(monkeypatch, tmp_path):
 
     with TestClient(api_main.app) as c:
         yield c
+        # A create-only test may leave its stub worker writing relative paths.
+        # Join it before monkeypatch restores cwd or the next fixture changes it.
+        for worker in threading.enumerate():
+            if worker.name.startswith("job-"):
+                worker.join(timeout=20)
+                assert not worker.is_alive(), "stub job worker did not stop"
 
     api_runner.registry.reset_for_tests()
 

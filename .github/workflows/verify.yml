@@ -6,6 +6,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   frontend:
@@ -53,11 +57,23 @@ jobs:
       # flake8 (.flake8) + mypy (mypy.ini) over src/ and api/, then pytest.
       - name: Lint, type-check and test
         run: make check
+      - name: Release guard behavior tests
+        run: python -m unittest discover -s scripts/tests -v
 
+      - name: Read the reviewed runtime pin
+        id: pins
+        run: |
+          python - <<'PYCODE'
+          import json, os, re
+          pin = json.load(open("release-lock.json"))["finaudit"]["commit"]
+          assert re.fullmatch(r"[0-9a-f]{40}", pin)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("finaudit_commit=" + pin + "\n")
+          PYCODE
       - uses: actions/checkout@v4
         with:
           repository: kevin1000x/finaudit-agent
-          ref: 85b0a6d9e0df3f98bee1b886d664772dd2f4a450
+          ref: ${{ steps.pins.outputs.finaudit_commit }}
           path: .finaudit-source
           persist-credentials: false
       - name: Prepare pinned FinAudit runtime
@@ -65,5 +81,16 @@ jobs:
       - name: Verify imported runtime and coverage
         run: |
           PYTHONPATH=build/finaudit/src python -c "from service.api import coverage_endpoint; code, body = coverage_endpoint(); assert code == 200; print(body)"
-      - name: Verify complete image assembles
-        run: docker build -t cninfo-workbench:ci .
+      - name: Prepare and validate the exact public runtime snapshot
+        run: |
+          mkdir -p "$RUNNER_TEMP/cninfo-release"
+          python scripts/prepare_hf_release.py --output "$RUNNER_TEMP/cninfo-release/hf-stage" --manifest "$RUNNER_TEMP/cninfo-release/hf-manifest.json"
+          python scripts/prepare_hf_release.py --output "$RUNNER_TEMP/cninfo-release/hf-stage" --manifest "$RUNNER_TEMP/cninfo-release/hf-manifest.json" --verify
+      - name: Verify the upload snapshot builds a complete image
+        run: docker build -t cninfo-workbench:ci "$RUNNER_TEMP/cninfo-release/hf-stage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-manifest-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/cninfo-release/hf-manifest.json
+            ${{ runner.temp }}/cninfo-release/hf-stage/release.json

@@ -19,13 +19,15 @@ export const onRequest = async ({ request, env, params }: PagesContext): Promise
   const path = segments.join("/");
   // Never attach privileged credentials to arbitrary upstream paths.
   const isPublic = path === "stocks" || path === "healthz";
-  const allowedMethod = isPublic ? "GET"
-    : path === "jobs" ? "POST"
-    : /^jobs\/[A-Za-z0-9_-]+\/cancel$/.test(path) ? "POST"
-    : /^jobs\/[A-Za-z0-9_-]+(?:\/(?:stream|result))?$/.test(path) ? "GET"
+  const allowedMethods = isPublic ? ["GET"]
+    : path === "me/jobs" || path === "me/watchlist" ? ["GET"]
+    : /^me\/watchlist\/\d{6}$/.test(path) ? ["PUT", "DELETE"]
+    : path === "jobs" ? ["POST"]
+    : /^jobs\/[A-Za-z0-9_-]+\/cancel$/.test(path) ? ["POST"]
+    : /^jobs\/[A-Za-z0-9_-]+(?:\/(?:stream|result))?$/.test(path) ? ["GET"]
     : null;
-  if (!allowedMethod) return json(404, "没有这个接口。");
-  if (request.method !== allowedMethod) return json(405, "不支持此请求方式。");
+  if (!allowedMethods) return json(404, "没有这个接口。");
+  if (!allowedMethods.includes(request.method)) return json(405, "不支持此请求方式。");
 
   const authorization = request.headers.get("Authorization");
   if (mode === "supabase" && !isPublic && !/^Bearer\s+\S+$/i.test(authorization ?? "")) {

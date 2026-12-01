@@ -4,7 +4,9 @@ import type {
   CreateJobRequest,
   CreateJobResponse,
   JobSnapshot,
+  JobSummary,
 } from "./types";
+import type { Stock } from "./stocks";
 
 const BASE = "/api/proxy";
 
@@ -25,10 +27,44 @@ export class ApiError extends Error {
   public readonly status: number;
   public readonly detail: unknown;
   constructor(status: number, detail: unknown) {
-    super(`API ${status}: ${JSON.stringify(detail)}`);
+    super(apiErrorMessage(status, detail));
     this.status = status;
     this.detail = detail;
   }
+}
+
+const API_ERROR_MESSAGES: Record<number, string> = {
+  401: "登录已失效，请重新登录。",
+  403: "当前账户没有权限进行此操作。",
+  404: "未找到这条记录，请刷新后重试。",
+  409: "任务状态已变化，请刷新后重试。",
+  410: "结果文件已过期或不可用，请重新运行分析。",
+  422: "提交内容有误，请检查公司代码、报告期与分析选项。",
+  429: "分析服务正忙，请稍后重试。",
+  503: "服务暂不可用，请稍后重试。",
+};
+
+function apiErrorMessage(status: number, detail: unknown): string {
+  // Transport callers may pass a parsed FastAPI response or its raw JSON text.
+  // Preserve a concise Chinese detail, never stringify internal error fields.
+  let candidate = detail;
+  for (let depth = 0; depth < 3; depth++) {
+    if (typeof candidate === "string") {
+      const value = candidate.trim();
+      if (value.startsWith("{") || value.startsWith("[") || value.startsWith('"')) {
+        try { candidate = JSON.parse(value); continue; }
+        catch { break; }
+      }
+      if (/[\u3400-\u9fff]/.test(value) && value.length <= 240 && !["{", "}", "[", "]", "<", ">"].some(character => value.includes(character))) return value;
+      break;
+    }
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate) && "detail" in candidate) {
+      candidate = candidate.detail;
+      continue;
+    }
+    break;
+  }
+  return API_ERROR_MESSAGES[status] ?? (status >= 500 ? "服务暂时出错，请稍后重试。" : "请求未完成，请稍后重试。");
 }
 
 export async function createJob(
@@ -42,9 +78,27 @@ export async function createJob(
   return asJson<CreateJobResponse>(resp);
 }
 
-export async function getJob(jobId: string): Promise<JobSnapshot> {
-  const resp = await authenticatedFetch(`${BASE}/jobs/${jobId}`);
+export async function getJob(jobId: string, signal?: AbortSignal): Promise<JobSnapshot> {
+  const resp = await authenticatedFetch(`${BASE}/jobs/${encodeURIComponent(jobId)}`, { signal });
   return asJson<JobSnapshot>(resp);
+}
+
+export async function listJobs(offset = 0, signal?: AbortSignal): Promise<{ items: JobSummary[]; total: number }> {
+  return asJson(await authenticatedFetch(`${BASE}/me/jobs?limit=20&offset=${offset}`, { signal }));
+}
+
+export async function getWatchlist(signal?: AbortSignal): Promise<{ items: Stock[] }> {
+  return asJson(await authenticatedFetch(`${BASE}/me/watchlist`, { signal }));
+}
+
+export async function saveWatchlistStock(code: string): Promise<void> {
+  const response = await authenticatedFetch(`${BASE}/me/watchlist/${encodeURIComponent(code)}`, { method: "PUT" });
+  if (!response.ok) throw new ApiError(response.status, await response.text());
+}
+
+export async function removeWatchlistStock(code: string): Promise<void> {
+  const response = await authenticatedFetch(`${BASE}/me/watchlist/${encodeURIComponent(code)}`, { method: "DELETE" });
+  if (!response.ok) throw new ApiError(response.status, await response.text());
 }
 
 export function streamUrl(jobId: string): string {

@@ -35,17 +35,19 @@ def client(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://project.supabase.co")
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "publishable-test-key")
 
-    def get_user(url, *, headers, timeout, allow_redirects):
+    def get_user(method, url, *, headers, timeout, allow_redirects):
+        assert method == "GET"
         assert url == "https://project.supabase.co/auth/v1/user"
         assert headers["apikey"] == "publishable-test-key"
-        assert timeout == 5 and allow_redirects is False
+        assert timeout == (10, 25) and allow_redirects is False
         user_id = TOKENS.get(headers["Authorization"].removeprefix("Bearer "))
         if user_id:
             return AuthResponse(200, {"id": user_id, "user_metadata": {"user_id": BOB}})
         return AuthResponse(401, {})
 
-    monkeypatch.setattr(auth.requests, "get", get_user)
-    monkeypatch.setattr(main, "start_job", lambda spec, owner_id=None: registry.reserve(spec, owner_id))
+    monkeypatch.setattr(auth, "http_request", get_user)
+    monkeypatch.setattr(main, "start_job", lambda spec, owner_id=None, loop=None: registry.reserve(spec, owner_id))
+    monkeypatch.setattr(main, "get_store", lambda: types.SimpleNamespace(get_job=lambda *_: None))
     registry.reset_for_tests()
     with TestClient(main.app) as test_client:
         yield test_client
@@ -82,9 +84,9 @@ def test_supabase_mode_never_falls_back_to_legacy(client, monkeypatch):
 
 def test_readiness_checks_configuration_and_required_audit(client, monkeypatch):
     monkeypatch.setenv("REQUIRE_AUDIT", "1")
-    monkeypatch.setattr(main.app.state, "audit_enabled", False)
+    monkeypatch.setitem(main.app.state._state, "audit_enabled", False)
     assert client.get("/readyz").status_code == 503
-    monkeypatch.setattr(main.app.state, "audit_enabled", True)
+    monkeypatch.setitem(main.app.state._state, "audit_enabled", True)
     response = client.get("/readyz")
     assert response.status_code == 200 and response.json()["ready"] is True
     assert "publishable-test-key" not in response.text
@@ -99,7 +101,7 @@ def test_readiness_checks_configuration_and_required_audit(client, monkeypatch):
 def test_auth_transport_failure_is_unavailable_not_permission(client, monkeypatch):
     def unavailable(*args, **kwargs):
         raise requests.Timeout("private upstream detail")
-    monkeypatch.setattr(auth.requests, "get", unavailable)
+    monkeypatch.setattr(auth, "http_request", unavailable)
     response = client.get("/jobs/anything", headers=headers())
     assert response.status_code == 503
     assert "private" not in response.text
@@ -107,7 +109,7 @@ def test_auth_transport_failure_is_unavailable_not_permission(client, monkeypatc
 
 @pytest.mark.parametrize("body", [{}, {"id": "not-a-user"}, {"user_metadata": {"id": ALICE}}, None])
 def test_malformed_auth_response_does_not_authenticate(client, monkeypatch, body):
-    monkeypatch.setattr(auth.requests, "get", lambda *a, **kw: AuthResponse(200, body))
+    monkeypatch.setattr(auth, "http_request", lambda *a, **kw: AuthResponse(200, body))
     assert client.get("/jobs/anything", headers=headers()).status_code == 503
 
 

@@ -36,6 +36,7 @@ Run locally:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -45,18 +46,22 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sse_starlette.sse import EventSourceResponse
 
 from .audit_mount import mount_audit_routes
-from .auth import Principal, auth_configured, require_user
+from .auth import Principal, auth_configured, auth_mode, require_user
+from .progress import interrupted_progress
+from .workbench_store import StoreUnavailable, get_store
 from src.stock_catalog import CatalogUnavailable, StockCatalog
 from .runner import (
     JobAlreadyRunning,
     JobNotCancellable,
     JobSpec,
     JobState,
+    job_summary,
+    persist_job_state,
     registry,
     start_job,
     subscribe,
@@ -83,7 +88,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in allowed_origins if o.strip()],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -96,9 +101,41 @@ app.state.audit_enabled = mount_audit_routes(app)
 stock_catalog = StockCatalog(Path(os.environ.get("STOCK_CATALOG_CACHE", "data/dictionaries/stock_catalog.json")))
 
 
+@app.exception_handler(StoreUnavailable)
+async def store_unavailable_handler(_request, _error):
+    return JSONResponse(status_code=503, content={"detail": str(StoreUnavailable())})
+
+
+def signed_in_user(principal: Principal) -> str:
+    if principal.user_id is None:
+        raise HTTPException(status_code=401, detail="sign in required")
+    return principal.user_id
+
+
+def historical_job(job_id: str, principal: Principal) -> dict:
+    if principal.user_id is None or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise HTTPException(status_code=404, detail="job not found")
+    record = get_store().get_job(job_id, principal.user_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="job not found")
+    return historical_summary(record)
+
+
+def historical_summary(record: dict) -> dict:
+    summary = {key: value for key, value in record.items() if key not in {"user_id", "instance_id"}}
+    if summary["status"] == "interrupted":
+        summary["progress"] = interrupted_progress(summary["progress"])
+    summary.update(download_available=False, history_saved=True, history_syncing=False,
+                   result_path=None, history_length=0)
+    return summary
+
+
 def owned_job(job_id: str, principal: Principal) -> JobState:
     job = registry.get(job_id)
-    if not job or job.owner_id != principal.user_id:
+    if not job:
+        historical_job(job_id, principal)
+        raise HTTPException(status_code=410, detail="此任务运行实例已结束，历史仍可查看，日志和下载已过期。")
+    if job.owner_id != principal.user_id:
         # A guessed id must not disclose whether another user's job exists.
         raise HTTPException(status_code=404, detail="job not found")
     return job
@@ -125,7 +162,9 @@ class CreateJobRequest(BaseModel):
             raise ValueError(
                 f"invalid stock_code(s) {bad[:5]}; must be exactly 6 digits"
             )
-        return v
+        if any(c.startswith(("4", "8", "92")) or c[0] not in "02369" for c in v):
+            raise ValueError("unsupported market; only SH/SZ stock codes are supported")
+        return list(dict.fromkeys(v))
 
     @field_validator("years")
     @classmethod
@@ -136,7 +175,7 @@ class CreateJobRequest(BaseModel):
             raise ValueError(
                 f"years out of range [{MIN_YEAR}, {upper}]: {bad[:5]}"
             )
-        return v
+        return list(dict.fromkeys(v))
 
     @field_validator("report_types")
     @classmethod
@@ -146,7 +185,7 @@ class CreateJobRequest(BaseModel):
             raise ValueError(
                 f"invalid report_types {bad}; allowed: {sorted(ALLOWED_REPORT_TYPES)}"
             )
-        return v
+        return list(dict.fromkeys(v))
 
     @field_validator("financial_data_csv")
     @classmethod
@@ -214,7 +253,14 @@ def readyz():
         "audit_mounted": bool(app.state.audit_enabled),
         "audit_required": audit_required,
     }
-    ready = checks["auth_configured"] and (not audit_required or checks["audit_mounted"])
+    try:
+        if auth_mode() == "supabase":
+            get_store()
+        checks["history_configured"] = True
+    except (StoreUnavailable, HTTPException):
+        checks["history_configured"] = False
+    ready = (checks["auth_configured"] and checks["history_configured"]
+             and (not audit_required or checks["audit_mounted"]))
     return JSONResponse({"ready": ready, "checks": checks}, status_code=200 if ready else 503)
 
 
@@ -225,6 +271,48 @@ def search_stocks(q: str = Query("", max_length=64), limit: int = Query(20, ge=1
         return stock_catalog.search(q, limit)
     except CatalogUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.get("/me/jobs")
+def my_jobs(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
+            principal: Principal = Depends(require_user)) -> dict:
+    user_id = signed_in_user(principal)
+    records, total = get_store().list_jobs(user_id, limit, offset)
+    items = []
+    for record in records:
+        live = registry.get(record["id"])
+        items.append(job_summary(live) if live and live.owner_id == user_id else historical_summary(record))
+    return {"items": items, "total": total}
+
+
+@app.get("/me/watchlist")
+def my_watchlist(principal: Principal = Depends(require_user)) -> dict:
+    user_id = signed_in_user(principal)
+    return {"items": get_store().list_watchlist(user_id)}
+
+
+@app.put("/me/watchlist/{code}")
+def put_watchlist(code: str, principal: Principal = Depends(require_user)) -> dict:
+    user_id = signed_in_user(principal)
+    if not STOCK_CODE_RE.fullmatch(code):
+        raise HTTPException(status_code=422, detail="股票代码必须为六位数字")
+    try:
+        matches = stock_catalog.search(code, 20)["items"]
+    except CatalogUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    stock = next((item for item in matches if item["code"] == code), None)
+    if stock is None:
+        raise HTTPException(status_code=404, detail="证券目录中未找到该公司")
+    return get_store().put_watchlist(user_id, stock)
+
+
+@app.delete("/me/watchlist/{code}", status_code=204)
+def delete_watchlist(code: str, principal: Principal = Depends(require_user)) -> Response:
+    user_id = signed_in_user(principal)
+    if not STOCK_CODE_RE.fullmatch(code):
+        raise HTTPException(status_code=422, detail="股票代码必须为六位数字")
+    get_store().delete_watchlist(user_id, code)
+    return Response(status_code=204)
 
 
 @app.post("/jobs", response_model=CreateJobResponse)
@@ -242,7 +330,7 @@ async def create_job(
         save_parsed_text=req.save_parsed_text,
     )
     try:
-        job = start_job(spec, owner_id=principal.user_id)
+        job = await asyncio.to_thread(start_job, spec, owner_id=principal.user_id, loop=asyncio.get_running_loop())
     except JobAlreadyRunning as exc:
         detail = {"error": "another job is already running"}
         active = registry.get(exc.running_id)
@@ -257,26 +345,24 @@ async def create_job(
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str, principal: Principal = Depends(require_user)) -> dict:
+    if registry.get(job_id) is None:
+        return historical_job(job_id, principal)
     job = owned_job(job_id, principal)
+    if not job.history_saved:
+        # Idempotently retry the trusted worker snapshot, never client data.
+        persist_job_state(job)
     return {
-        "id": job.id,
-        "status": job.status,
-        "started_at": job.started_at,
-        "finished_at": job.finished_at,
-        "error": job.error,
+        **job_summary(job),
         "result_path": job.result_path,
         "history_length": len(job.history),
-        "spec": {
-            "company_codes": job.spec.company_codes,
-            "years": job.spec.years,
-            "report_types": job.spec.report_types,
-        },
     }
 
 
 @app.get("/jobs/{job_id}/stream")
 async def stream_job(job_id: str, principal: Principal = Depends(require_user)):
-    job = owned_job(job_id, principal)
+    # Historical lookup may call PostgREST. Keep that I/O off the event loop;
+    # snapshot/subscription below remain on the loop for their atomicity.
+    job = await asyncio.to_thread(owned_job, job_id, principal)
 
     async def event_source():
         # Snapshot history and register subscriber atomically — no `await`

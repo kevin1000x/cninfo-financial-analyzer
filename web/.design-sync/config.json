@@ -1,0 +1,42 @@
+{
+  "pkg": "cninfo-analyzer-web",
+  "globalName": "CninfoAnalyzer",
+  "shape": "package",
+  "buildCmd": "node .design-sync/build-css.mjs",
+  "srcDir": "src",
+  "tsconfig": "tsconfig.app.json",
+  "cssEntry": ".design-sync/.cache/css/ds.css",
+  "componentSrcMap": {
+    "Button": "src/components/ui.tsx",
+    "Chip": "src/components/ui.tsx",
+    "Logomark": "src/components/ui.tsx",
+    "AskForm": "src/components/AskForm.tsx",
+    "CoveragePanel": "src/components/CoveragePanel.tsx",
+    "JobForm": "src/components/JobForm.tsx",
+    "ResultCard": "src/components/ResultCard.tsx",
+    "VerdictList": "src/components/VerdictList.tsx",
+    "StreamView": null
+  },
+  "dtsPropsFor": {
+    "Button": "  /** Visual weight. `primary` is the emerald call-to-action; at most one per view. */\n  variant?: \"primary\" | \"secondary\" | \"ghost\" | \"danger-ghost\";\n  /** `sm` = 28px (dense toolbars), `md` = 36px (default). */\n  size?: \"sm\" | \"md\";\n  className?: string;\n  children?: React.ReactNode;\n  type?: \"button\" | \"submit\" | \"reset\";\n  disabled?: boolean;\n  onClick?: React.MouseEventHandler<HTMLButtonElement>;\n  /** Every other button attribute is spread onto the underlying <button>. */\n  [key: string]: unknown;",
+    "Chip": "  /**\n   * `neutral` is the default and carries no judgement - keep it for outcomes\n   * that are correct but negative (\"can't check this\"). `danger` is reserved\n   * for real findings.\n   */\n  tone?: \"neutral\" | \"accent\" | \"success\" | \"warn\" | \"danger\";\n  /** Leading status dot in the chip's own colour. */\n  dot?: boolean;\n  /** Breathes the dot; only meaningful together with `dot`. */\n  pulse?: boolean;\n  className?: string;\n  children?: React.ReactNode;\n  /** Every other span attribute is spread onto the underlying <span>. */\n  [key: string]: unknown;",
+    "Logomark": "  /**\n   * Required in practice: the mark has no intrinsic size, so without a size\n   * class it stretches to fill its container. Use e.g. \"h-7 w-7\".\n   */\n  className?: string;",
+    "AskForm": "  /** Controlled value - the parent owns the text. */\n  value: string;\n  onChange(v: string): void;\n  onSubmit(question: string): void;\n  /** Dims the field and swaps the submit label; the button stays mounted. */\n  busy: boolean;\n  /** UTF-8 BYTE cap, mirrored from the server so the counter matches what gets rejected. */\n  maxBytes: number;\n  /** All copy is a prop: the same form serves 问一个问题 and 粘一段结论. */\n  label?: string;\n  placeholder?: string;\n  submitLabel?: string;\n  busyLabel?: string;\n  emptyHint?: string;\n  hint?: string;\n  rows?: number;",
+    "CoveragePanel": "  /** `null` renders the loading state. */\n  coverage: {\n    rows: Array<{\n      /** `\"synthetic\"` rows are fixtures - never present them as real companies. */\n      nature: \"real\" | \"synthetic\";\n      fixture_id: string;\n      stock_code: string;\n      fiscal_year: number;\n      /** Empty for synthetic rows by design: fixture company names are invented. */\n      short_name: string;\n    }>;\n    counts: { real: number; synthetic: number; total: number };\n    /** Server-authored. Rendered verbatim - do not summarise it. */\n    notice: string;\n  } | null;\n  /** Non-null renders the alert state instead of the list. */\n  error: string | null;\n  onPick(stockCode: string, year: number): void;",
+    "JobForm": "  onSubmit(req: {\n    company_codes: string[];\n    years: number[];\n    report_types: Array<\"annual\" | \"semi_annual\" | \"quarterly\">;\n    financial_data_csv?: string | null;\n    financial_data_source?: \"none\" | \"akshare\";\n  }): Promise<void> | void;\n  /** Greys out the submit button; the fields stay editable. */\n  disabled?: boolean;",
+    "ResultCard": "  jobId: string;\n  /** Observation count. Below 2 the card shows the z-score/TNI caveat. */\n  rows: number;\n  /** Server-side path of the xlsx; `null` hides the file block. */\n  resultPath: string | null;\n  onReset(): void;",
+    "VerdictList": "  report: {\n    text: string;\n    /** How the server read the whole paste. Shown first, never hidden. */\n    read_as: \"QUESTION\" | \"STATEMENT\";\n    claims: Array<{\n      text: string;\n      /**\n       * The set is CLOSED at five. `NOT_COVERED` and `NOT_CHECKABLE` are\n       * SUCCESSFUL outcomes - never style them as errors.\n       */\n      verdict: \"CONSISTENT\" | \"INCONSISTENT\" | \"AMBIGUOUS_BASIS\" | \"NOT_COVERED\" | \"NOT_CHECKABLE\";\n      verdict_meaning: string;\n      asked: string | null;\n      stated_value: string | null;\n      stated_text: string | null;\n      reason: string;\n      /** Subject/period carried over from an earlier sentence. Always rendered. */\n      inherited: string | null;\n      answer: unknown | null;\n    }>;\n    /** All five keys always present - a missing key and a zero are not the same thing. */\n    counts: Record<\"CONSISTENT\" | \"INCONSISTENT\" | \"AMBIGUOUS_BASIS\" | \"NOT_COVERED\" | \"NOT_CHECKABLE\", number>;\n    answer: unknown | null;\n  };"
+  },
+  "docsDir": ".design-sync/docs",
+  "guidelinesGlob": [
+    "DESIGN.md"
+  ],
+  "runtimeFontPrefixes": [
+    "PingFang",
+    "Hiragino",
+    "Microsoft YaHei",
+    "Noto Sans SC",
+    "Segoe UI"
+  ],
+  "readmeHeader": ".design-sync/conventions.md"
+}

@@ -13,6 +13,8 @@ import requests
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from .http_client import HTTP_TIMEOUT, http_request
+
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -72,10 +74,10 @@ def require_user(
     # Do not trust decoded claims or client user_id. Auth validates JWT signature
     # and expiration on every request; no server session/token cache can outlive it.
     try:
-        response = requests.get(
-            f"{url}/auth/v1/user",
+        response = http_request(
+            "GET", f"{url}/auth/v1/user",
             headers={"apikey": key, "Authorization": f"Bearer {creds.credentials}"},
-            timeout=5,
+            timeout=HTTP_TIMEOUT,
             allow_redirects=False,
         )
     except requests.RequestException:

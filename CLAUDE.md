@@ -9,11 +9,11 @@ The `api/` package wraps the existing `FinancialAnalysisPipeline` over HTTP for 
 ### 1. SSE heartbeat is a protocol-level comment, not an event
 - `EventSourceResponse(..., ping=15)` is the only heartbeat mechanism. It emits SSE comments (`:ping`) at the wire level; the browser and our `EventSource` client do not see them as messages.
 - **Do not** emit `{"type": "ping", ...}` payloads from the runner. Do not push pings into `job.history`. Replay would surface them as noise on every refresh.
-- Tests must guard this: after a completed job, `job.history` types must be a subset of `{status, log, done, error, eof}`.
+- Tests must guard this: after a completed job, `job.history` types must be a subset of `{status, task_progress, log, done, error, eof}`. `task_progress` carries actual per-report state; do not infer completion from log counts.
 
 ### 2. Local Vite dev does not inject Authorization
 - These legacy instructions apply to `AUTH_MODE=legacy` (the compatibility default). A multi-user deployment must explicitly use `AUTH_MODE=supabase` on both backend and proxy.
-- Supabase mode forwards the user's `Authorization: Bearer <access_token>` unchanged. `api/auth.py` validates it with `SUPABASE_URL/auth/v1/user`, using `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`) as `apikey`; no service-role key is required and missing config fails closed.
+- Supabase mode forwards the user's `Authorization: Bearer <access_token>` unchanged. `api/auth.py` validates it with `SUPABASE_URL/auth/v1/user`, using `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`) as `apikey`; authentication itself needs no service-role key and missing config fails closed. Durable history/watchlist writes separately require a server-only service-role key and always filter by the validated owner.
 - A job's `owner_id` comes only from the validated user response. Status, SSE, result and cancellation must call `owned_job`; non-owners receive 404. Busy responses may include a job id only for the same owner. Legacy jobs have no owner and cannot be adopted by signed-in users.
 - `/audit/*` in Supabase mode needs BOTH the user Bearer and its separate `X-Finaudit-Token`. Never replace the user's Bearer with the service token in that mode. Fetch-based SSE carries the user Bearer; never put an access token in a stream URL.
 - The Vite dev server's `server.proxy` forwards `/api/proxy/*` to `http://localhost:8000` **without** adding any `Authorization` header.
@@ -78,7 +78,8 @@ ALLOWED_REPORT_TYPES = {"annual", "semi_annual", "quarterly"}
 - The batch path (`parse_phase`) keeps the configured flag because it exports those CSVs as deliverables.
 - If a future metric needs tables on the streaming path, flip that one call site — don't widen `config.yaml`, which would re-enable extraction for every caller.
 
-### 10. The streaming manifest is a run's only durable trace
+### 10. Streaming manifest and account history
+- The local streaming manifest preserves per-report computation details. Supabase separately persists owner-scoped job summaries and watchlists; result attachments remain ephemeral. `history_syncing` distinguishes an in-flight write from a failed `history_saved` state. Store reconciliation assumes one API instance; never run two against the same production database.
 - `run_streaming` records every task in `StreamingManifest` (default `data/results/streaming_manifest.json`, override `streaming.manifest_path`) and writes **per task**, not in batches. A cancel or the watchdog SIGTERMs the worker without unwinding it, so a batch counter would lose the tail; and results otherwise live only in memory until the final export.
 - Statuses are exhaustive and mutually exclusive: `ok`, `no_announcements`, `query_error`, `no_url`, `download_failed`, `no_text`, `process_error`. **Every** early `return None` in `_process_single_report` must record one — a task that vanishes without a ledger entry is exactly the bug this exists to prevent.
 - `ok` entries carry the **whole analysis dict**, not just a status. That is what lets `resume=True` export a complete summary instead of only the reports it re-processed.

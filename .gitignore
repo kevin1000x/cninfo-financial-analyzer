@@ -104,6 +104,7 @@ cookies.json
 !.env.example
 !web/.env.example
 .finaudit-source/
+supabase/.temp/
 
 # ===========================
 # Large / Binary files

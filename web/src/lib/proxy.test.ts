@@ -28,6 +28,29 @@ it("keeps the stock directory public and enforces exact methods", async () => {
   expect((await onRequest({ request: new Request("https://web.example/api/proxy/jobs/abc/cancel"), env: base, params: { path: ["jobs", "abc", "cancel"] } })).status).toBe(405);
 });
 
+it("requires user authentication for history and watchlists", async () => {
+  const fetcher = vi.fn(); vi.stubGlobal("fetch", fetcher);
+  for (const path of ["me/jobs", "me/watchlist", "me/watchlist/600519"]) {
+    const method = path.endsWith("600519") ? "PUT" : "GET";
+    const response = await onRequest({ request: new Request(`https://web.example/api/proxy/${path}`, { method }), env: base, params: { path: path.split("/") } });
+    expect(response.status).toBe(401);
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("forwards only allowed personal routes and preserves pagination and the user token", async () => {
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ items: [] })); vi.stubGlobal("fetch", fetcher);
+  for (const [path, method] of [["me/jobs", "GET"], ["me/watchlist", "GET"], ["me/watchlist/600519", "PUT"], ["me/watchlist/600519", "DELETE"]]) {
+    const response = await onRequest({ request: new Request(`https://web.example/api/proxy/${path}?limit=20&offset=20`, { method, headers: { Authorization: "Bearer account-a" } }), env: base, params: { path: path.split("/") } });
+    expect(response.status).toBe(200);
+    const [url, init] = fetcher.mock.calls.at(-1)!;
+    expect(url).toBe(`https://backend.example/${path}?limit=20&offset=20`);
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer account-a");
+  }
+  const rejected = await onRequest({ request: new Request("https://web.example/api/proxy/me/watchlist/600519", { method: "POST", headers: { Authorization: "Bearer account-a" } }), env: base, params: { path: ["me", "watchlist", "600519"] } });
+  expect(rejected.status).toBe(405);
+});
+
 import { onRequest as auditProxy } from "../../functions/api/audit/[[path]]";
 it("audit keeps service token separate while forwarding user authentication", async () => {
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({})); vi.stubGlobal("fetch", fetcher);

@@ -34,11 +34,11 @@ export function StockPicker({ selected, onChange }: { selected: Stock[]; onChang
   const items = result?.items ?? [];
 
   return <div className="flex flex-col gap-3">
-    <div className="flex items-baseline justify-between gap-2"><label htmlFor={listId + "-input"} className="text-sm font-medium">选择公司</label><span className="text-xs text-fg-3">名称 / 代码 / 拼音</span></div>
+    <label htmlFor={listId + "-input"} className="sr-only">搜索公司名称、代码或拼音</label>
     <div className="relative" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}>
-      <div className="flex items-center gap-2 rounded-md border border-border-strong bg-surface-2 px-3 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+      <div className="flex items-center gap-2 rounded-md border border-border-strong bg-surface px-3 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
         <svg aria-hidden="true" viewBox="0 0 20 20" className="h-4 w-4 shrink-0 fill-none stroke-fg-3" strokeWidth="1.6"><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4 4" /></svg>
-        <input id={listId + "-input"} type="search" role="combobox" aria-autocomplete="list" aria-expanded={open} aria-controls={listId} aria-activedescendant={open && items[active] ? `${listId}-${active}` : undefined} autoComplete="off" value={query} placeholder="搜索公司，如「茅台」或「600519」" className="h-12 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-fg-4" onFocus={() => setOpen(true)} onChange={e => { setQuery(e.target.value); setOpen(true); setLoading(true); setResult(null); setError(null); setActive(0); }} onKeyDown={e => {
+        <input id={listId + "-input"} type="search" name="company-search" spellCheck={false} role="combobox" aria-autocomplete="list" aria-expanded={open} aria-controls={listId} aria-activedescendant={open && items[active] ? `${listId}-${active}` : undefined} autoComplete="off" value={query} placeholder="公司名称、代码或拼音" className="h-11 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-fg-4" onFocus={() => setOpen(true)} onChange={e => { setQuery(e.target.value); setOpen(true); setLoading(true); setResult(null); setError(null); setActive(0); }} onKeyDown={e => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "Escape") { setOpen(false); return; }
           if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); setOpen(true); setActive(i => Math.max(0, Math.min(items.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))); }
@@ -61,7 +61,7 @@ export function StockPicker({ selected, onChange }: { selected: Stock[]; onChang
         {result?.stale && <p className="border-t border-border px-3 py-2 text-[11px] text-amber-700 dark:text-amber-400">正在使用缓存目录，最新公司信息可能尚未同步。</p>}
       </div>}
     </div>
-    {selected.length > 0 && <ul aria-label="已选公司" className="flex flex-wrap gap-2">{selected.map(stock => <li key={stock.code} className="flex min-h-9 items-center gap-2 rounded-md border border-accent/20 bg-accent-soft pl-3 text-xs"><span className="font-medium">{stock.name}</span><span className="font-mono text-fg-3">{stock.code}</span><button type="button" aria-label={`移除 ${stock.name}`} onClick={() => onChange(selected.filter(s => s.code !== stock.code))} className="grid h-9 w-9 place-items-center rounded-r-md text-fg-3 hover:bg-accent/10 hover:text-fg focus-visible:outline-accent">×</button></li>)}</ul>}
-    <p className="text-[11px] leading-relaxed text-fg-3">公司目录用于提交年报分析。结论核查的可用公司与年份，请查看核查页的覆盖范围。</p>
+    {selected.length > 0 && <ul aria-label="已选公司" className="flex flex-wrap gap-2">{selected.map(stock => <li key={stock.code} className="flex min-h-10 items-center gap-2 rounded-md border border-accent/20 bg-accent-soft pl-3 text-xs"><span className="font-medium">{stock.name}</span><span className="font-mono text-fg-3">{stock.code}</span><button type="button" aria-label={`移除 ${stock.name}`} onClick={() => onChange(selected.filter(s => s.code !== stock.code))} className="grid h-10 w-10 place-items-center rounded-r-md text-fg-3 hover:bg-accent/10 hover:text-fg focus-visible:outline-accent">×</button></li>)}</ul>}
+    <p className="text-[11px] leading-relaxed text-fg-3">支持名称、六位代码与数据源提供的拼音</p>
   </div>;
 }

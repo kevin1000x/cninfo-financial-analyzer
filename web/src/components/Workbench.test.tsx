@@ -1,0 +1,171 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { Session } from "@supabase/supabase-js";
+import App from "@/App";
+import { AuthContext } from "@/lib/authContext";
+import { AuthDialog } from "./AuthPanel";
+import { WatchlistPanel } from "./WatchlistPanel";
+import { HistoryView } from "./HistoryView";
+import { StreamView } from "./StreamView";
+import type { JobSnapshot, JobSummary } from "@/lib/types";
+import type { StreamEvent } from "@/lib/sse";
+
+const mocks = vi.hoisted(() => ({ getWatchlist: vi.fn(), saveWatchlistStock: vi.fn(), removeWatchlistStock: vi.fn(), listJobs: vi.fn(), getJob: vi.fn(), createJob: vi.fn(), streamJob: vi.fn(), cancelJob: vi.fn(), downloadResult: vi.fn(), signIn: vi.fn(), signUp: vi.fn(), resetPassword: vi.fn(), updateUser: vi.fn(), signOut: vi.fn(), searchStocks: vi.fn() }));
+vi.mock("@/lib/api", () => mocks);
+vi.mock("@/lib/auth", () => ({ authRequired: true, AUTH_REDIRECT_URL: "https://app.rgt7611lab.dpdns.org/", supabase: { auth: { signInWithPassword: mocks.signIn, signUp: mocks.signUp, resetPasswordForEmail: mocks.resetPassword, updateUser: mocks.updateUser, signOut: mocks.signOut } }, authenticatedFetch: vi.fn() }));
+vi.mock("@/lib/stocks", async importOriginal => ({ ...await importOriginal<object>(), searchStocks: mocks.searchStocks }));
+const stock = { code: "600519", name: "贵州茅台", market: "SH", supported: true };
+const session = { user: { id: "user-a", email: "research@example.com" } } as Session;
+function provider(children: React.ReactNode, loggedIn = false) { return <AuthContext.Provider value={{ session: loggedIn ? session : null, ready: true, error: null, recovering: false, finishRecovery() {} }}>{children}</AuthContext.Provider>; }
+const completed: JobSummary = { id: "saved-job", status: "done", created_at: "2026-12-01T12:00:00Z", updated_at: "2026-12-01T12:10:00Z", started_at: null, finished_at: null, error: null, result_path: "result.xlsx", history_length: 0, spec: { company_codes: ["600519"], years: [2023], report_types: ["annual"] }, progress: { done: 1, total: 1, succeeded: 1, failed: 0, items: [{ code: "600519", year: 2023, report_type: "annual", status: "done", stage: "completed" }] }, rows: 1, download_available: false };
+beforeEach(() => {
+  vi.resetAllMocks(); localStorage.clear(); window.location.hash = "";
+  mocks.getWatchlist.mockResolvedValue({ items: [] }); mocks.listJobs.mockResolvedValue({ items: [], total: 0 });
+  mocks.searchStocks.mockResolvedValue({ items: [stock], total: 1, updated_at: null, stale: false });
+  mocks.streamJob.mockImplementation(async () => {});
+  Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value() { this.open = true; } });
+  Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value() { this.open = false; } });
+});
+afterEach(() => cleanup());
+
+it("lets anonymous researchers configure a batch and opens an account dialog instead of submitting", async () => {
+  const user = userEvent.setup();
+  render(provider(<App />));
+  await user.type(screen.getByRole("combobox"), "茅台");
+  await user.click(await screen.findByRole("button", { name: /600519.*贵州茅台.*SH/ }));
+  expect(screen.getByText("配置预览 · 尚未提交")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: /开始分析/ }));
+  expect(screen.getByRole("dialog", { name: "登录工作台" })).toBeTruthy();
+  expect(mocks.createJob).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "关闭账户弹窗" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: "移除 贵州茅台" })).toBeTruthy();
+});
+
+it("keeps the selected research configuration when the identity changes", async () => {
+  const user = userEvent.setup();
+  const view = render(provider(<App />));
+  await user.type(screen.getByRole("combobox"), "茅台");
+  await user.click(await screen.findByRole("button", { name: /600519.*贵州茅台.*SH/ }));
+  view.rerender(provider(<App />, true));
+  expect(screen.getByRole("button", { name: "移除 贵州茅台" })).toBeTruthy();
+  expect(await screen.findByText("还没有自选。选好公司后，点击右上方收藏。")).toBeTruthy();
+});
+
+it("saves canonical company codes, selects a saved company and removes it from the account", async () => {
+  const user = userEvent.setup(); const onSelect = vi.fn();
+  mocks.getWatchlist.mockResolvedValueOnce({ items: [] }).mockResolvedValueOnce({ items: [stock] }).mockResolvedValueOnce({ items: [] });
+  mocks.saveWatchlistStock.mockResolvedValue(undefined); mocks.removeWatchlistStock.mockResolvedValue(undefined);
+  render(provider(<WatchlistPanel selected={[stock]} onSelect={onSelect} onAuthRequest={vi.fn()} />, true));
+  await screen.findByText("还没有自选。选好公司后，点击右上方收藏。");
+  await user.click(screen.getByRole("button", { name: "收藏已选公司" }));
+  const select = await screen.findByRole("button", { name: /贵州茅台.*600519/ });
+  expect(mocks.saveWatchlistStock).toHaveBeenCalledWith("600519");
+  await user.click(select); expect(onSelect).toHaveBeenCalledWith(stock);
+  await user.click(screen.getByRole("button", { name: "从自选移除 贵州茅台" }));
+  await waitFor(() => expect(mocks.removeWatchlistStock).toHaveBeenCalledWith("600519"));
+  await screen.findByText("还没有自选。选好公司后，点击右上方收藏。");
+});
+
+it("shows persisted history without offering unavailable attachments and opens its real snapshot", async () => {
+  const user = userEvent.setup(); const onOpen = vi.fn().mockResolvedValue(undefined);
+  mocks.listJobs.mockResolvedValue({ items: [completed], total: 1 });
+  render(<HistoryView onOpen={onOpen} />);
+  await screen.findByText("附件不可用");
+  expect(screen.queryByRole("button", { name: "下载" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "查看" }));
+  expect(onOpen).toHaveBeenCalledWith(completed);
+});
+
+it("does not reopen SSE for a terminal historical job", () => {
+  render(<StreamView snapshot={completed} preview={[]} stocks={[stock]} onTerminal={vi.fn()} onReset={vi.fn()} />);
+  expect(mocks.streamJob).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "附件不可用" }).hasAttribute("disabled")).toBe(true);
+  expect(screen.getByText("这是已保存的任务记录")).toBeTruthy();
+});
+
+it("renders server progress, distinguishes skipped reports, and warns when cloud history was not saved", async () => {
+  let receive: ((event: StreamEvent) => boolean | void) | undefined;
+  mocks.streamJob.mockImplementation(async (_id, _signal, onEvent) => { receive = onEvent; });
+  const running: JobSnapshot = { ...completed, status: "running", history_saved: true, progress: { ...completed.progress, done: 0, succeeded: 0, items: [{ ...completed.progress.items[0], status: "pending", stage: "pending" }] } };
+  render(<StreamView snapshot={running} preview={[]} stocks={[stock]} onTerminal={vi.fn()} onReset={vi.fn()} />);
+  act(() => { receive?.({ id: "1", event: "task_progress", data: JSON.stringify({ type: "task_progress", history_saved: false, progress: { done: 1, total: 1, succeeded: 0, failed: 0, items: [{ code: "600519", year: 2023, report_type: "annual", status: "skipped", stage: "no_announcements" }] } }) }); });
+  expect(screen.getByText("已跳过")).toBeTruthy();
+  expect(screen.getByText("无匹配公告")).toBeTruthy();
+  expect(screen.getByText(/历史同步失败/)).toBeTruthy();
+  expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("1");
+  expect(screen.getByText(/成功 0 · 失败 0 · 跳过 1/)).toBeTruthy();
+});
+
+it("submits registration with the canonical email callback and shows the mail confirmation state", async () => {
+  const user = userEvent.setup();
+  mocks.signUp.mockResolvedValue({ data: { session: null }, error: null });
+  render(provider(<AuthDialog open onClose={vi.fn()} />));
+  await user.click(screen.getByRole("button", { name: "注册账户" }));
+  const dialog = screen.getByRole("dialog", { name: "创建研究账户" });
+  await user.type(within(dialog).getByLabelText("邮箱"), "team@example.com");
+  await user.type(within(dialog).getByLabelText("密码"), "new-test-password");
+  await user.click(within(dialog).getByRole("button", { name: "创建账户" }));
+  expect(mocks.signUp).toHaveBeenCalledWith({ email: "team@example.com", password: "new-test-password", options: { emailRedirectTo: "https://app.rgt7611lab.dpdns.org/" } });
+  expect(await screen.findByRole("status")).toHaveProperty("textContent", "请查收确认邮件，验证邮箱后即可登录。若已注册，可直接返回登录。");
+});
+
+it("returns dialog cancellation to the shell without submitting a form", () => {
+  const onClose = vi.fn();
+  render(provider(<AuthDialog open onClose={onClose} />));
+  fireEvent(screen.getByRole("dialog"), new Event("cancel", { bubbles: false, cancelable: true }));
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(mocks.signIn).not.toHaveBeenCalled();
+});
+
+it("lets a completed stream retry an unavailable status refresh without claiming the attachment is missing", async () => {
+  const user = userEvent.setup();
+  let receive: ((event: StreamEvent) => boolean | void) | undefined;
+  mocks.streamJob.mockImplementation(async (_id, _signal, onEvent) => { receive = onEvent; });
+  mocks.getJob.mockRejectedValueOnce(new Error("503 unavailable")).mockResolvedValueOnce({ ...completed, download_available: true });
+  render(<StreamView snapshot={{ ...completed, status: "running", download_available: undefined }} preview={[]} stocks={[stock]} onTerminal={vi.fn()} onReset={vi.fn()} />);
+  act(() => { receive?.({ id: "1", event: "done", data: JSON.stringify({ type: "done", rows: 1, result_path: "result.xlsx", history_saved: true }) }); });
+  await screen.findByText("任务已结束，但结果文件状态尚未确认。请重新读取状态。");
+  expect(screen.queryByRole("button", { name: "附件不可用" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "重新读取状态" }));
+  const download = await screen.findByRole("button", { name: "下载 xlsx" });
+  expect(download.hasAttribute("disabled")).toBe(false);
+});
+
+it("cancels password recovery only after Supabase signs out the current session", async () => {
+  const user = userEvent.setup(); const finishRecovery = vi.fn(); const onClose = vi.fn();
+  let resolveSignOut: ((value: { error: null }) => void) | undefined;
+  mocks.signOut.mockImplementation(() => new Promise(resolve => { resolveSignOut = resolve; }));
+  render(<AuthContext.Provider value={{ session, ready: true, error: null, recovering: true, finishRecovery }}><AuthDialog open onClose={onClose} /></AuthContext.Provider>);
+  await user.click(screen.getByRole("button", { name: "取消并返回登录" }));
+  expect(mocks.signOut).toHaveBeenCalledWith({ scope: "local" });
+  expect(finishRecovery).not.toHaveBeenCalled(); expect(onClose).not.toHaveBeenCalled();
+  await act(async () => { resolveSignOut?.({ error: null }); });
+  expect(finishRecovery).toHaveBeenCalledOnce(); expect(onClose).toHaveBeenCalledOnce();
+});
+
+it("keeps a failed recovery sign-out visible and lets Escape retry safely", async () => {
+  const user = userEvent.setup(); const finishRecovery = vi.fn(); const onClose = vi.fn();
+  mocks.signOut.mockResolvedValueOnce({ error: new Error("network failure") }).mockResolvedValueOnce({ error: null });
+  render(<AuthContext.Provider value={{ session, ready: true, error: null, recovering: true, finishRecovery }}><AuthDialog open onClose={onClose} /></AuthContext.Provider>);
+  await user.click(screen.getByRole("button", { name: "取消并返回登录" }));
+  await screen.findByText("暂时无法退出恢复会话，请检查网络后重试取消。");
+  expect(finishRecovery).not.toHaveBeenCalled(); expect(onClose).not.toHaveBeenCalled();
+  fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+  await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  expect(mocks.signOut).toHaveBeenCalledTimes(2);
+});
+
+it("shows an in-flight history write as syncing and refreshes its confirmed result", async () => {
+  const user = userEvent.setup();
+  mocks.getJob.mockResolvedValue({ ...completed, history_saved: true, history_syncing: false });
+  render(<StreamView snapshot={{ ...completed, history_saved: false, history_syncing: true }} preview={[]} stocks={[stock]} onTerminal={vi.fn()} onReset={vi.fn()} />);
+  expect(screen.getByText("正在同步历史…")).toBeTruthy();
+  expect(screen.queryByText(/历史同步失败/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "重试同步" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "刷新同步状态" }));
+  await waitFor(() => expect(screen.queryByText("正在同步历史…")).toBeNull());
+  expect(mocks.getJob).toHaveBeenCalledWith(completed.id);
+});

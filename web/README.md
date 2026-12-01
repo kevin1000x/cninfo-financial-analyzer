@@ -1,6 +1,6 @@
 # cninfo-analyzer-web
 
-Web frontend for the [cninfo-financial-analyzer](https://github.com/kevin1000x/cninfo-financial-analyzer) Python pipeline. Lets users submit a stock-code/year batch, watch the streaming-analysis log, and download the resulting xlsx — all without touching the CLI.
+Web frontend in the [cninfo-financial-analyzer monorepo](https://github.com/kevin1000x/cninfo-financial-analyzer). Users search companies by name, code or pinyin, select report periods, follow per-report progress and download Excel results. Supabase accounts retain job history and watchlists across sessions.
 
 > **Note:** Result rows may be fewer than submitted tasks when CNINFO has no matching announcement for a stock/year/type combination, or a report fails to download or parse. This is pipeline-layer behavior, not a web-layer bug.
 

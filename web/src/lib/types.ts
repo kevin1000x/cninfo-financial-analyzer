@@ -8,10 +8,29 @@ export type JobStatus =
   | "running"
   | "done"
   | "error"
-  | "cancelled";
+  | "cancelled"
+  | "interrupted";
 
-export type JobEvent =
+export interface ReportTask {
+  code: string;
+  year: number;
+  report_type: string;
+  status: "pending" | "running" | "done" | "error" | "skipped";
+  stage: string;
+  error?: string;
+}
+
+export interface TaskProgress {
+  done: number;
+  total: number;
+  succeeded: number;
+  failed: number;
+  items: ReportTask[];
+}
+
+export type JobEvent = (
   | { type: "status"; status: string }
+  | { type: "task_progress"; progress: TaskProgress }
   | {
       type: "log";
       level: string;
@@ -21,7 +40,7 @@ export type JobEvent =
     }
   | { type: "done"; rows: number; result_path: string | null }
   | { type: "error"; error: string; trace: string }
-  | { type: "eof" };
+  | { type: "eof" }) & { history_saved?: boolean; history_syncing?: boolean };
 
 export interface CreateJobRequest {
   company_codes: string[];
@@ -44,9 +63,24 @@ export interface JobSnapshot {
   error: string | null;
   result_path: string | null;
   history_length: number;
+  created_at?: string;
+  updated_at?: string;
+  progress?: TaskProgress;
+  rows?: number;
+  download_available?: boolean;
+  history_saved?: boolean;
+  history_syncing?: boolean;
   spec: {
     company_codes: string[];
     years: number[];
     report_types: string[];
   };
+}
+
+export interface JobSummary extends JobSnapshot {
+  created_at: string;
+  updated_at: string;
+  progress: TaskProgress;
+  rows: number;
+  download_available: boolean;
 }

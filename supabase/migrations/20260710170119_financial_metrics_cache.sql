@@ -13,7 +13,7 @@ create table public.financial_metrics (
 
 alter table public.financial_metrics enable row level security;
 
-revoke all on table public.financial_metrics from anon, authenticated;
+revoke all on table public.financial_metrics from public, anon, authenticated;
 grant select, insert, update, delete on table public.financial_metrics to service_role;
 
 -- This project uses an event trigger to enable RLS on new public tables.

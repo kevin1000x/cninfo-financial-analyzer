@@ -23,8 +23,9 @@ export const onRequest = async ({ request, env, params }: PagesContext): Promise
     : path === "me/jobs" || path === "me/watchlist" ? ["GET"]
     : /^me\/watchlist\/\d{6}$/.test(path) ? ["PUT", "DELETE"]
     : path === "jobs" ? ["POST"]
-    : /^jobs\/[A-Za-z0-9_-]+\/cancel$/.test(path) ? ["POST"]
-    : /^jobs\/[A-Za-z0-9_-]+(?:\/(?:stream|result))?$/.test(path) ? ["GET"]
+    : /^jobs\/[A-Za-z0-9_-]+\/(?:cancel|rerun)$/.test(path) ? ["POST"]
+    : /^jobs\/[A-Za-z0-9_-]+$/.test(path) ? ["GET", "DELETE"]
+    : /^jobs\/[A-Za-z0-9_-]+\/(?:stream|result)$/.test(path) ? ["GET"]
     : null;
   if (!allowedMethods) return json(404, "没有这个接口。");
   if (!allowedMethods.includes(request.method)) return json(405, "不支持此请求方式。");

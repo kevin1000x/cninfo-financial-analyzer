@@ -11,9 +11,11 @@ import { HistoryView } from "./HistoryView";
 import { StreamView } from "./StreamView";
 import type { JobSnapshot, JobSummary } from "@/lib/types";
 import type { StreamEvent } from "@/lib/sse";
+import { ApiError } from "@/lib/api";
+import { loadActiveJobId, saveActiveJobId } from "@/lib/jobStore";
 
-const mocks = vi.hoisted(() => ({ getWatchlist: vi.fn(), saveWatchlistStock: vi.fn(), removeWatchlistStock: vi.fn(), listJobs: vi.fn(), getJob: vi.fn(), createJob: vi.fn(), streamJob: vi.fn(), cancelJob: vi.fn(), downloadResult: vi.fn(), signIn: vi.fn(), signUp: vi.fn(), resetPassword: vi.fn(), updateUser: vi.fn(), signOut: vi.fn(), searchStocks: vi.fn() }));
-vi.mock("@/lib/api", () => mocks);
+const mocks = vi.hoisted(() => ({ getWatchlist: vi.fn(), saveWatchlistStock: vi.fn(), removeWatchlistStock: vi.fn(), listJobs: vi.fn(), getJob: vi.fn(), createJob: vi.fn(), rerunJob: vi.fn(), deleteJob: vi.fn(), streamJob: vi.fn(), cancelJob: vi.fn(), downloadResult: vi.fn(), signIn: vi.fn(), signUp: vi.fn(), resetPassword: vi.fn(), updateUser: vi.fn(), signOut: vi.fn(), searchStocks: vi.fn() }));
+vi.mock("@/lib/api", async importOriginal => ({ ...await importOriginal<object>(), ...mocks }));
 vi.mock("@/lib/auth", () => ({ authRequired: true, AUTH_REDIRECT_URL: "https://app.rgt7611lab.dpdns.org/", supabase: { auth: { signInWithPassword: mocks.signIn, signUp: mocks.signUp, resetPasswordForEmail: mocks.resetPassword, updateUser: mocks.updateUser, signOut: mocks.signOut } }, authenticatedFetch: vi.fn() }));
 vi.mock("@/lib/stocks", async importOriginal => ({ ...await importOriginal<object>(), searchStocks: mocks.searchStocks }));
 const stock = { code: "600519", name: "贵州茅台", market: "SH", supported: true };
@@ -72,7 +74,7 @@ it("saves canonical company codes, selects a saved company and removes it from t
 it("shows persisted history without offering unavailable attachments and opens its real snapshot", async () => {
   const user = userEvent.setup(); const onOpen = vi.fn().mockResolvedValue(undefined);
   mocks.listJobs.mockResolvedValue({ items: [completed], total: 1 });
-  render(<HistoryView onOpen={onOpen} />);
+  render(<HistoryView onOpen={onOpen} onRerun={vi.fn()} onDeleted={vi.fn()} />);
   await screen.findByText("附件不可用");
   expect(screen.queryByRole("button", { name: "下载" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "查看" }));
@@ -203,7 +205,7 @@ it("uses the saved name over draft labels and falls back to a single code for un
 it("summarizes named and unresolved companies without repeating codes in history", async () => {
   const mixed = { ...completed, spec: { ...completed.spec, company_codes: ["600519", "600309", "000001"], company_names: { "600519": "贵州茅台" } } };
   mocks.listJobs.mockResolvedValue({ items: [mixed], total: 1 });
-  render(<HistoryView onOpen={vi.fn()} />);
+  render(<HistoryView onOpen={vi.fn()} onRerun={vi.fn()} onDeleted={vi.fn()} />);
   const title = await screen.findByText("贵州茅台 · 600309 等 3 家");
   const cell = title.closest("td")!;
   expect(within(cell).getByText("600519")).toBeTruthy();
@@ -240,7 +242,7 @@ it("shows durable history downloads separately from legacy missing files", async
   const stored = { ...completed, id: "cloud-job", download_available: true, artifact_status: "stored", artifact_durable: true };
   const missing = { ...completed, id: "old-job", artifact_status: "missing", artifact_durable: false };
   mocks.listJobs.mockResolvedValue({ items: [stored, missing], total: 2 });
-  render(<HistoryView onOpen={vi.fn()} />);
+  render(<HistoryView onOpen={vi.fn()} onRerun={vi.fn()} onDeleted={vi.fn()} />);
   expect(await screen.findByText("云端已保存")).toBeTruthy();
   expect(screen.getByText("附件已缺失")).toBeTruthy();
   expect(screen.getAllByRole("button", { name: "下载" })).toHaveLength(1);
@@ -269,4 +271,141 @@ it.each([410, 503])("refreshes the attachment after download HTTP %s without ass
     expect(mocks.downloadResult).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("alert")).toBeNull();
   }
+});
+
+it("reruns a saved batch once and immediately opens a fresh task without copying old results", async () => {
+  const named = { ...completed, can_rerun: true, spec: { ...completed.spec, company_names: { "600519": "贵州茅台" }, financial_data_source: "akshare" as const } };
+  mocks.listJobs.mockResolvedValue({ items: [named], total: 1 });
+  let resolve: ((value: { job_id: string; status: "pending" }) => void) | undefined;
+  mocks.rerunJob.mockImplementation(() => new Promise(done => { resolve = done; }));
+  window.location.hash = "#/history";
+  render(provider(<App />, true));
+  const rerun = await screen.findByRole("button", { name: "重新运行" });
+  fireEvent.click(rerun); fireEvent.click(rerun);
+  expect(mocks.rerunJob).toHaveBeenCalledExactlyOnceWith(completed.id);
+  expect(screen.getByRole("button", { name: "删除" }).hasAttribute("disabled")).toBe(true);
+  await act(async () => { resolve?.({ job_id: "new-job", status: "pending" }); });
+  const table = await screen.findByRole("table", { name: "当前批次逐份报告状态" });
+  expect(within(table).getByText("贵州茅台")).toBeTruthy();
+  expect(within(table).getByText("等待中")).toBeTruthy();
+  expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("0");
+  expect(loadActiveJobId("user-a")).toBe("new-job");
+  expect(mocks.createJob).not.toHaveBeenCalled();
+  expect(mocks.deleteJob).not.toHaveBeenCalled();
+  expect(mocks.getJob).not.toHaveBeenCalled();
+});
+
+it("keeps a refused rerun visible and lets the user retry", async () => {
+  const user = userEvent.setup();
+  const onRerun = vi.fn().mockRejectedValue(new ApiError(429, "busy"));
+  mocks.listJobs.mockResolvedValue({ items: [completed], total: 1 });
+  render(<HistoryView onOpen={vi.fn()} onRerun={onRerun} onDeleted={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: "重新运行" }));
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "分析服务正忙，请稍后重试。");
+  expect(screen.getByText("600519")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "重新运行" }).hasAttribute("disabled")).toBe(false);
+});
+
+it("blocks incompatible history actions and explains why a batch cannot be rerun", async () => {
+  mocks.listJobs.mockResolvedValue({ items: [
+    { ...completed, id: "deleting-job", deletion_pending: true, download_available: true },
+    { ...completed, id: "running-job", status: "running" },
+    { ...completed, id: "legacy-job", can_rerun: false, rerun_unavailable_reason: "旧记录缺少完整配置，请新建分析。" },
+  ], total: 3 });
+  render(<HistoryView onOpen={vi.fn()} onRerun={vi.fn()} onDeleted={vi.fn()} />);
+  const deleting = (await screen.findByText("批次 deleting")).closest("tr")!;
+  for (const name of ["查看", "下载", "重新运行"]) expect(within(deleting).getByRole("button", { name }).hasAttribute("disabled")).toBe(true);
+  expect(within(deleting).getByRole("button", { name: "重试删除" }).hasAttribute("disabled")).toBe(false);
+  const running = screen.getByText("批次 running-").closest("tr")!;
+  for (const name of ["重新运行", "删除"]) expect(within(running).getByRole("button", { name }).hasAttribute("disabled")).toBe(true);
+  expect(screen.getByText("旧记录缺少完整配置，请新建分析。")).toBeTruthy();
+});
+
+it("confirms the company, years and irreversible attachment removal, and lets Escape cancel with focus return", async () => {
+  const user = userEvent.setup();
+  mocks.listJobs.mockResolvedValue({ items: [{ ...completed, spec: { ...completed.spec, company_names: { "600519": "贵州茅台" } } }], total: 1 });
+  render(<HistoryView onOpen={vi.fn()} onRerun={vi.fn()} onDeleted={vi.fn()} />);
+  const trigger = await screen.findByRole("button", { name: "删除" });
+  await user.click(trigger);
+  const dialog = screen.getByRole("dialog", { name: "删除这条分析记录？" });
+  expect(within(dialog).getByText("贵州茅台（600519）")).toBeTruthy();
+  expect(within(dialog).getByText("2023 · 年报")).toBeTruthy();
+  expect(within(dialog).getByText(/结果附件将永久删除，无法恢复/)).toBeTruthy();
+  expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" }));
+  fireEvent(dialog, new Event("cancel", { cancelable: true }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  expect(mocks.deleteJob).not.toHaveBeenCalled();
+});
+
+it("retains a failed deletion and retries cleanup before removing the record", async () => {
+  const user = userEvent.setup(); const onDeleted = vi.fn();
+  mocks.listJobs.mockResolvedValueOnce({ items: [completed], total: 1 }).mockResolvedValueOnce({ items: [{ ...completed, deletion_pending: true }], total: 1 }).mockResolvedValue({ items: [], total: 0 });
+  mocks.deleteJob.mockRejectedValueOnce(new ApiError(503, "storage unavailable")).mockResolvedValue(undefined);
+  render(<HistoryView onOpen={vi.fn()} onRerun={vi.fn()} onDeleted={onDeleted} />);
+  await user.click(await screen.findByRole("button", { name: "删除" }));
+  await user.click(screen.getByRole("button", { name: "删除记录及附件" }));
+  const dialog = screen.getByRole("dialog");
+  expect(await within(dialog).findByRole("alert")).toHaveProperty("textContent", "删除未完成。服务暂不可用，请稍后重试。");
+  expect(screen.getByText("批次 saved-jo")).toBeTruthy();
+  expect(onDeleted).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "查看" }).hasAttribute("disabled")).toBe(true);
+  await user.click(within(dialog).getByRole("button", { name: "重试删除" }));
+  expect(await screen.findByText("还没有分析记录")).toBeTruthy();
+  expect(onDeleted).toHaveBeenCalledExactlyOnceWith(completed.id);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "分析记录" }));
+});
+
+it("falls back to the previous page after deleting the last row on a later page", async () => {
+  const user = userEvent.setup();
+  const firstPage = Array.from({ length: 20 }, (_, index) => ({ ...completed, id: `first-${index}` }));
+  mocks.listJobs.mockResolvedValueOnce({ items: firstPage, total: 21 }).mockResolvedValueOnce({ items: [completed], total: 21 }).mockResolvedValueOnce({ items: [], total: 20 }).mockResolvedValue({ items: firstPage, total: 20 });
+  mocks.deleteJob.mockResolvedValue(undefined);
+  render(<HistoryView onOpen={vi.fn()} onRerun={vi.fn()} onDeleted={vi.fn()} />);
+  await screen.findByText("21 个研究批次");
+  await user.click(screen.getByRole("button", { name: "下一页" }));
+  await user.click(await screen.findByRole("button", { name: "删除" }));
+  await user.click(screen.getByRole("button", { name: "删除记录及附件" }));
+  expect(await screen.findByText("20 个研究批次")).toBeTruthy();
+  expect(screen.getByText("第 1 页")).toBeTruthy();
+  expect(mocks.listJobs.mock.calls.map(call => call[0])).toEqual([0, 20, 20, 0]);
+});
+
+it.each([true, false])("only accepts a delete 404 after the refreshed list confirms absence: %s", async absent => {
+  const user = userEvent.setup(); const onDeleted = vi.fn();
+  mocks.listJobs.mockResolvedValueOnce({ items: [completed], total: 1 }).mockResolvedValue({ items: absent ? [] : [completed], total: absent ? 0 : 1 });
+  mocks.deleteJob.mockRejectedValue(new ApiError(404, "not found"));
+  render(<HistoryView onOpen={vi.fn()} onRerun={vi.fn()} onDeleted={onDeleted} />);
+  await user.click(await screen.findByRole("button", { name: "删除" }));
+  await user.click(screen.getByRole("button", { name: "删除记录及附件" }));
+  if (absent) { expect(await screen.findByText("记录及附件已删除。")).toBeTruthy(); expect(onDeleted).toHaveBeenCalledWith(completed.id); }
+  else { expect(await screen.findByRole("alert")).toHaveProperty("textContent", "删除未完成。未找到这条记录，请刷新后重试。"); expect(onDeleted).not.toHaveBeenCalled(); }
+});
+
+it("clears the deleted restored snapshot and its account-scoped local storage entry", async () => {
+  const user = userEvent.setup();
+  saveActiveJobId(completed.id, "user-a");
+  mocks.getJob.mockResolvedValue(completed);
+  mocks.listJobs.mockResolvedValueOnce({ items: [completed], total: 1 }).mockResolvedValue({ items: [], total: 0 });
+  mocks.deleteJob.mockResolvedValue(undefined);
+  window.location.hash = "#/history";
+  render(provider(<App />, true));
+  await user.click(await screen.findByRole("button", { name: "删除" }));
+  await user.click(screen.getByRole("button", { name: "删除记录及附件" }));
+  await screen.findByText("记录及附件已删除。");
+  expect(loadActiveJobId("user-a")).toBeNull();
+  await user.click(screen.getByRole("link", { name: "年报分析" }));
+  expect(await screen.findByRole("heading", { name: "新建年报分析" })).toBeTruthy();
+  expect(screen.queryByText("批次 saved-jo")).toBeNull();
+});
+
+it("does not restore a download surface for a record awaiting deletion cleanup", async () => {
+  saveActiveJobId(completed.id, "user-a");
+  mocks.getJob.mockResolvedValue({ ...completed, deletion_pending: true, download_available: true });
+  render(provider(<App />, true));
+  expect(await screen.findByText("这条记录的删除尚未完成，请到“我的记录”重试删除。")).toBeTruthy();
+  expect(loadActiveJobId("user-a")).toBeNull();
+  expect(screen.queryByRole("button", { name: "下载 xlsx" })).toBeNull();
+  expect(mocks.streamJob).not.toHaveBeenCalled();
 });

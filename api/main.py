@@ -53,10 +53,12 @@ from sse_starlette.sse import EventSourceResponse
 
 from .audit_mount import mount_audit_routes
 from .artifact_storage import (
-    ArtifactMissing, ArtifactUnavailable, get_artifact_storage, public_artifact, validate_metadata,
+    MAX_BYTES, ArtifactMissing, ArtifactUnavailable, get_artifact_storage, public_artifact, validate_metadata,
 )
 from .auth import Principal, auth_configured, auth_mode, require_user
 from .progress import interrupted_progress
+from .job_locks import job_action_lock
+from .local_outputs import cleanup_job_outputs
 from .workbench_store import StoreUnavailable, get_store
 from src.stock_catalog import CatalogUnavailable, StockCatalog
 from .runner import (
@@ -64,7 +66,9 @@ from .runner import (
     JobNotCancellable,
     JobSpec,
     JobState,
+    RERUN_FIELDS,
     job_record,
+    history_actions,
     job_summary,
     persist_job_state,
     registry,
@@ -160,23 +164,33 @@ def historical_summary(record: dict) -> dict:
     if record.get("artifact"):
         validate_metadata(record["artifact"], record["user_id"], record["id"])
     summary.update(public_artifact(record))
+    summary.update(history_actions(record))
     if summary["status"] == "done" and summary["artifact_status"] == "none":
         summary["artifact_status"] = "missing"
-    summary.update(download_available=summary["status"] == "done" and summary["artifact_durable"],
+    summary.update(download_available=summary["status"] == "done" and summary["artifact_durable"]
+                   and not summary["deletion_pending"],
                    history_saved=True, history_syncing=False,
                    result_path=None, history_length=0)
+    if summary["deletion_pending"]:
+        summary["artifact_durable"] = False
     return summary
 
 
 def owned_job(job_id: str, principal: Principal) -> JobState:
     job = registry.get(job_id)
     if not job:
-        historical_job(job_id, principal)
+        ensure_not_deleting(historical_record(job_id, principal))
         raise HTTPException(status_code=410, detail="此任务运行实例已结束，历史与已保存附件仍可查看，实时日志已过期。")
     if job.owner_id != principal.user_id:
         # A guessed id must not disclose whether another user's job exists.
         raise HTTPException(status_code=404, detail="job not found")
+    ensure_not_deleting(job_record(job))
     return job
+
+
+def ensure_not_deleting(record: dict) -> None:
+    if record.get("deletion_pending"):
+        raise HTTPException(status_code=409, detail="任务正在删除，请重试完成删除。")
 
 
 def _max_year() -> int:
@@ -368,8 +382,12 @@ async def create_job(
         save_parsed_text=req.save_parsed_text,
         company_names=await asyncio.to_thread(company_names, req.company_codes),
     )
+    return await asyncio.to_thread(start_request_job, spec, principal, asyncio.get_running_loop())
+
+
+def start_request_job(spec: JobSpec, principal: Principal, loop) -> CreateJobResponse:
     try:
-        job = await asyncio.to_thread(start_job, spec, owner_id=principal.user_id, loop=asyncio.get_running_loop())
+        job = start_job(spec, owner_id=principal.user_id, loop=loop)
     except JobAlreadyRunning as exc:
         detail = {"error": "another job is already running"}
         active = registry.get(exc.running_id)
@@ -382,18 +400,79 @@ async def create_job(
     return CreateJobResponse(job_id=job.id, status=job.status)
 
 
+@app.post("/jobs/{job_id}/rerun", response_model=CreateJobResponse)
+async def rerun_job(job_id: str, principal: Principal = Depends(require_user)) -> CreateJobResponse:
+    # A thread RLock is not an async-task lock: keep the whole source action on
+    # one worker thread, including creating the new job, without any await.
+    return await asyncio.to_thread(rerun_job_locked, job_id, principal, asyncio.get_running_loop())
+
+
+def rerun_job_locked(job_id: str, principal: Principal, loop) -> CreateJobResponse:
+    signed_in_user(principal)
+    with job_action_lock(job_id):
+        record = historical_record(job_id, principal)
+        live = registry.get(job_id)
+        if live and live.deletion_pending:
+            record["deletion_pending"] = True
+        actions = history_actions(record, worker_active=registry.running_id() == job_id)
+        if not actions["can_rerun"]:
+            raise HTTPException(status_code=409, detail=actions["rerun_unavailable_reason"])
+        saved = record["spec"]
+        if saved["financial_data_csv"] not in {None, "examples/financial_data.csv"}:
+            raise HTTPException(status_code=409, detail="此历史的财务数据引用不可重跑，请重新配置。")
+        try:
+            request = CreateJobRequest(**{key: saved[key] for key in RERUN_FIELDS})
+        except ValueError:
+            raise HTTPException(status_code=409, detail="此历史配置已不可用，请重新配置分析。") from None
+        spec = JobSpec(**request.model_dump(), company_names=company_names(request.company_codes))
+        return start_request_job(spec, principal, loop)
+
+
+@app.delete("/jobs/{job_id}", status_code=204)
+def delete_job(job_id: str, principal: Principal = Depends(require_user)) -> Response:
+    user_id = signed_in_user(principal)
+    with job_action_lock(job_id):
+        record = historical_record(job_id, principal)
+        live = registry.get(job_id)
+        if (record["status"] in {"pending", "running"} or registry.running_id() == job_id
+                or (live is not None and live.status in {"pending", "running"})):
+            raise HTTPException(status_code=409, detail="任务仍在运行，请等待结束或先取消。")
+        with live.persistence_lock if live else nullcontext():
+            # Freeze old object references even if the DB response is lost.
+            # Storage is never touched until the durable marker is confirmed.
+            if live:
+                live.deletion_pending = True
+            store = get_store()
+            record = store.begin_delete(job_id, user_id)
+            if record.get("artifact"):
+                get_artifact_storage().delete(record["artifact"], user_id, job_id)
+            cleanup_job_outputs(job_id, live.result_path if live else None)
+            store.delete_job(job_id, user_id)
+            registry.discard(job_id)
+    return Response(status_code=204)
+
+
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str, principal: Principal = Depends(require_user)) -> dict:
+    with job_action_lock(job_id):
+        return job_snapshot(job_id, principal)
+
+
+def job_snapshot(job_id: str, principal: Principal) -> dict:
     if registry.get(job_id) is None:
         record = historical_record(job_id, principal)
-        if record["status"] == "done" and record.get("artifact") and record.get("artifact_status") != "stored":
+        if (not record.get("deletion_pending") and record["status"] == "done"
+                and record.get("artifact") and record.get("artifact_status") != "stored"):
             try:
                 read_stored_artifact(record)
             except ArtifactMissing:
                 pass
         return historical_summary(record)
-    job = owned_job(job_id, principal)
-    if not job.history_saved or (job.status == "done" and not job.artifact_committed):
+    job = registry.get(job_id)
+    assert job is not None
+    if job.owner_id != principal.user_id:
+        raise HTTPException(status_code=404, detail="job not found")
+    if not job.deletion_pending and (not job.history_saved or (job.status == "done" and not job.artifact_committed)):
         # Idempotently retry the trusted worker snapshot, never client data.
         persist_job_state(job)
     return {
@@ -461,8 +540,14 @@ async def stream_job(job_id: str, principal: Principal = Depends(require_user)):
 
 @app.get("/jobs/{job_id}/result")
 def download_result(job_id: str, principal: Principal = Depends(require_user)):
+    with job_action_lock(job_id):
+        return job_result(job_id, principal)
+
+
+def job_result(job_id: str, principal: Principal):
     if registry.get(job_id) is None:
         record = historical_record(job_id, principal)
+        ensure_not_deleting(record)
         if record["status"] != "done":
             raise HTTPException(status_code=409, detail="job not ready")
         return artifact_response(record)
@@ -480,6 +565,20 @@ def download_result(job_id: str, principal: Principal = Depends(require_user)):
     if not path.exists():
         raise HTTPException(status_code=410, detail="result file missing on disk")
 
+    if job.owner_id is not None:
+        # Copy while holding the job lock. FileResponse reads later, after a
+        # concurrent DELETE could already have removed the local file.
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(MAX_BYTES + 1)
+        except OSError:
+            raise ArtifactMissing() from None
+        if len(data) > MAX_BYTES:
+            raise HTTPException(status_code=413, detail="结果附件超过 20 MiB 下载限制，请减少批次规模后重新分析。")
+        return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": f'attachment; filename="result-{job.id}.xlsx"',
+                                 "Cache-Control": "private, no-store"})
+
     return FileResponse(
         path=str(path),
         filename=path.name,
@@ -488,6 +587,12 @@ def download_result(job_id: str, principal: Principal = Depends(require_user)):
 
 
 def read_stored_artifact(record: dict) -> bytes:
+    with job_action_lock(record["id"]):
+        ensure_not_deleting(record)
+        return read_stored_artifact_locked(record)
+
+
+def read_stored_artifact_locked(record: dict) -> bytes:
     live = registry.get(record["id"])
     if live is not None and live.owner_id != record["user_id"]:
         raise HTTPException(status_code=404, detail="job not found")
@@ -496,6 +601,7 @@ def read_stored_artifact(record: dict) -> bytes:
     with live.persistence_lock if live else nullcontext():
         if live:
             record.update(job_record(live))
+        ensure_not_deleting(record)
         return _read_stored_artifact(record, live)
 
 

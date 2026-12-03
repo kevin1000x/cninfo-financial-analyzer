@@ -368,7 +368,9 @@ TNI = Standardized_Tone × (-1) × Standardized_Performance
 
 * `Standardized_Tone = (Tone - Mean_Tone) / StdDev_Tone`
 * `Standardized_Performance = (ΔPerformance - Mean_ΔPerformance) / StdDev_ΔPerformance`
-* `ΔPerformance = (ROA_t - ROA_{t-1})` 或 `(OCF_t - OCF_{t-1}) / Total_Assets`
+* `ΔPerformance` 优先取同一公司本年与上一自然年的 ROA 差额。两年 ROA 有缺失时，才取同两年的 OCF 差额。两项均按财务 CSV 的原始列计算。
+
+TNI 的两项标准化使用同一批语调和绩效都有效的报告。两项同比均不可用时，导出保留报告和原始语调，绩效得分和 TNI 留空。真实的零变化以 0 计入标准化。财务 CSV 中完全相同的重复行只计一次，同一公司年度有冲突的记录需先核对。
 
 ## 实现参考
 
@@ -481,7 +483,7 @@ cookies = downloader.download_with_login(wait_seconds=60)
 | roa_change          | ROA 同比变化         |
 | ocf                 | 经营现金流            |
 | ocf_change          | OCF 同比变化         |
-| perf_score          | 标准化绩效得分          |
+| perf_score          | 用于标准化的原始绩效变化值    |
 | tni                 | 语调标准化创新得分（TNI）   |
 
 ## 测试

@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 from openpyxl import load_workbook
 
+from src.metrics import MetricsCalculator, load_financial_data_from_csv
 from src.pipeline import (
     FinancialAnalysisPipeline,
     StreamingManifest,
@@ -295,6 +296,43 @@ def test_pipeline_public_text_selector_uses_configured_thresholds(pipeline_stub)
 
     assert text == full_text
     assert source == 'full_text'
+
+
+def test_tni_export_with_a_missing_financial_year(pipeline_stub, tmp_path):
+    pipeline_stub.metrics_calculator = MetricsCalculator({'metrics': {}})
+    pipeline_stub.config['output']['summary_columns'] = [
+        'stock_code', 'tone_raw', 'perf_score', 'tni',
+    ]
+    tone = pd.DataFrame({
+        'stock_code': ['000001', '000002', '000003'],
+        'year': [2023, 2023, 2023],
+        'tone_raw': [0.2, 0.8, 1.0],
+    })
+    csv_path = tmp_path / 'financial.csv'
+    csv_path.write_text(
+        'stock_code,year,roa,ocf\n'
+        '000001,2022,0.25,10\n000001,2023,0.375,20\n'
+        '000002,2022,0.5,10\n000002,2023,0.25,8\n'
+        '000003,2021,0.1,10\n000003,2023,0.9,500\n',
+        encoding='utf-8',
+    )
+    financial = load_financial_data_from_csv(str(csv_path))
+
+    metrics = pipeline_stub.metrics_phase(tone, financial)
+    workbook = load_workbook(pipeline_stub.save_results(metrics), read_only=True)
+    try:
+        rows = {
+            code: (raw_tone, perf, tni)
+            for code, raw_tone, perf, tni in workbook.active.iter_rows(min_row=2, values_only=True)
+        }
+    finally:
+        workbook.close()
+
+    # Only the two complete pairs enter either sample z-score. Their tone
+    # and performance have opposite ranks, giving +0.5 TNI for each.
+    assert rows['000001'] == pytest.approx((0.2, 0.125, 0.5))
+    assert rows['000002'] == pytest.approx((0.8, -0.25, 0.5))
+    assert rows['000003'] == (1.0, None, None)
 
 
 def test_save_results_normalizes_exported_types(pipeline_stub, monkeypatch):

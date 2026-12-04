@@ -45,9 +45,9 @@ class MetricsCalculator:
             mean = series.mean()
             std = series.std()
 
-            if std == 0:
+            if pd.notna(std) and std == 0:
                 logger.warning("Standard deviation is 0, returning zeros")
-                return pd.Series(0, index=series.index)
+                return series * 0.0
 
             standardized = (series - mean) / std
 
@@ -56,9 +56,9 @@ class MetricsCalculator:
             min_val = series.min()
             max_val = series.max()
 
-            if max_val == min_val:
+            if pd.notna(max_val) and max_val == min_val:
                 logger.warning("Min equals max, returning zeros")
-                return pd.Series(0, index=series.index)
+                return series * 0.0
 
             standardized = (series - min_val) / (max_val - min_val)
 
@@ -81,18 +81,21 @@ class MetricsCalculator:
             Series of metric changes
         """
         if metric not in financial_data.columns:
-            logger.error(f"Metric '{metric}' not found in financial data")
-            return pd.Series()
+            return pd.Series(float('nan'), index=financial_data.index, name=f'{metric}_change')
 
-        # Sort by stock_code and year
-        df = financial_data.sort_values(['stock_code', 'year']).copy()
+        codes = financial_data['stock_code']
+        years = pd.to_numeric(financial_data['year'], errors='coerce')
+        current = pd.to_numeric(financial_data[metric], errors='coerce')
+        annual = pd.DataFrame({'stock_code': codes, 'year': years, metric: current})
+        keys = ['stock_code', 'year']
+        annual = annual.dropna(subset=keys).drop_duplicates()
+        if annual.duplicated(keys).any():
+            raise ValueError(f"Conflicting {metric} values for the same stock_code and year")
 
-        # Calculate change within each company
-        df[f'{metric}_change'] = df.groupby('stock_code')[metric].diff()
-
-        logger.debug(f"Calculated {metric} changes")
-
-        return df[f'{metric}_change']
+        prior_keys = pd.MultiIndex.from_arrays([codes, years - 1])
+        prior = annual.set_index(keys)[metric].reindex(prior_keys)
+        change = current - prior.set_axis(financial_data.index)
+        return change.replace([float('inf'), -float('inf')], float('nan')).rename(f'{metric}_change')
 
     def calculate_performance_score(self,
                                     financial_data: pd.DataFrame,
@@ -112,28 +115,9 @@ class MetricsCalculator:
         Returns:
             Series of performance scores
         """
-        df = financial_data.copy()
-
-        # Calculate changes for both metrics
-        primary_change_col = f'{primary_metric}_change'
-        secondary_change_col = f'{secondary_metric}_change'
-
-        # Calculate changes
-        if primary_metric in df.columns:
-            df[primary_change_col] = self.calculate_performance_change(df, primary_metric)
-
-        if secondary_metric in df.columns:
-            df[secondary_change_col] = self.calculate_performance_change(df, secondary_metric)
-
-        # Use primary, fallback to secondary
-        if primary_change_col in df.columns:
-            perf_score = df[primary_change_col].fillna(df.get(secondary_change_col, 0))
-        else:
-            perf_score = df.get(secondary_change_col, pd.Series(0, index=df.index))
-
-        logger.info(f"Calculated performance scores using {primary_metric} and {secondary_metric}")
-
-        return perf_score
+        primary = self.calculate_performance_change(financial_data, primary_metric)
+        secondary = self.calculate_performance_change(financial_data, secondary_metric)
+        return primary.fillna(secondary)
 
     def calculate_tni(self,
                       tone_scores: pd.Series,
@@ -155,23 +139,18 @@ class MetricsCalculator:
         Returns:
             Series of TNI scores
         """
-        # Ensure series are aligned
-        common_index = tone_scores.index.intersection(performance_scores.index)
-        tone_aligned = tone_scores.loc[common_index]
-        perf_aligned = performance_scores.loc[common_index]
+        return self._tni_metrics(tone_scores, performance_scores)['tni']
 
-        # Standardize both series
-        tone_standardized = self.standardize_series(tone_aligned, self.standardization)
-        perf_standardized = self.standardize_series(perf_aligned, self.standardization)
-
-        # Calculate TNI
-        # TNI = Tone_Z × (-1) × Perf_Z
-        tni = tone_standardized * (-1) * perf_standardized
-
-        logger.info(f"Calculated TNI for {len(tni)} observations")
-        logger.debug(f"TNI range: [{tni.min():.3f}, {tni.max():.3f}]")
-
-        return tni
+    def _tni_metrics(self, tone_scores: pd.Series, performance_scores: pd.Series) -> pd.DataFrame:
+        tone, performance = tone_scores.align(performance_scores, join='inner')
+        paired = tone.notna() & performance.notna()
+        tone_normalized = self.standardize_series(tone.where(paired), self.standardization)
+        perf_normalized = self.standardize_series(performance.where(paired), self.standardization)
+        return pd.DataFrame({
+            'tone_normalized': tone_normalized,
+            'perf_score_normalized': perf_normalized,
+            'tni': -tone_normalized * perf_normalized,
+        })
 
     def merge_tone_and_financial(self,
                                  tone_results: pd.DataFrame,
@@ -201,10 +180,11 @@ class MetricsCalculator:
         # Merge on stock_code and year
         merged = pd.merge(
             tone_results,
-            financial_data,
+            financial_data.drop_duplicates(),
             on=['stock_code', 'year'],
             how='left',
-            suffixes=('', '_financial')
+            suffixes=('', '_financial'),
+            validate='many_to_one',
         )
 
         logger.info(f"Merged data: {len(merged)} rows")
@@ -232,16 +212,14 @@ class MetricsCalculator:
         # merge happened first, every company's first row would lose its
         # prior-year baseline and its YoY change would be NaN.
         financial = financial_data.copy()
+        changes = {
+            metric: self.calculate_performance_change(financial, metric)
+            for metric in dict.fromkeys([*self.performance_indicators, 'roa', 'ocf'])
+        }
         for metric in self.performance_indicators:
-            if metric in financial.columns:
-                change_col = f'{metric}_change'
-                financial[change_col] = self.calculate_performance_change(financial, metric)
-
-        financial['perf_score'] = self.calculate_performance_score(
-            financial,
-            primary_metric='roa',
-            secondary_metric='ocf'
-        )
+            if metric in financial or f'{metric}_change' in financial:
+                financial[f'{metric}_change'] = changes[metric]
+        financial['perf_score'] = changes['roa'].fillna(changes['ocf'])
 
         # Merge datasets
         df = self.merge_tone_and_financial(tone_results, financial)
@@ -253,23 +231,8 @@ class MetricsCalculator:
         # Handle missing data according to configured strategy
         df = self.handle_missing_data(df)
 
-        # Standardize tone scores
-        df['tone_normalized'] = self.standardize_series(
-            df['tone_raw'],
-            self.standardization
-        )
-
-        # Standardize performance scores
-        df['perf_score_normalized'] = self.standardize_series(
-            df['perf_score'],
-            self.standardization
-        )
-
-        # Calculate TNI
-        df['tni'] = self.calculate_tni(
-            df['tone_raw'],
-            df['perf_score']
-        )
+        tni_metrics = self._tni_metrics(df['tone_raw'], df['perf_score'])
+        df[tni_metrics.columns] = tni_metrics
 
         logger.info(f"Calculated all metrics for {len(df)} observations")
 
@@ -340,21 +303,21 @@ class MetricsCalculator:
             DataFrame with handled missing values
         """
         if self.missing_strategy == 'skip':
-            # Remove rows with missing key values
-            df = df.dropna(subset=['tone_raw', 'perf_score'])
-            logger.info(f"Dropped rows with missing data: {len(df)} remaining")
+            # A report with a tone but no financial baseline is still exportable.
+            return df.dropna(subset=['tone_raw']).copy()
 
-        elif self.missing_strategy == 'interpolate':
-            # Interpolate within each company
-            df = df.groupby('stock_code').apply(
-                lambda x: x.interpolate(method='linear')
-            ).reset_index(drop=True)
-            logger.info("Interpolated missing data")
-
-        elif self.missing_strategy == 'forward_fill':
-            # Forward fill within each company
-            df = df.groupby('stock_code').fillna(method='ffill')
-            logger.info("Forward filled missing data")
+        if self.missing_strategy in ('interpolate', 'forward_fill'):
+            # A derived YoY must come from two observed annual values.
+            columns = df.columns.drop(['stock_code', 'year', 'perf_score'], errors='ignore')
+            columns = columns[~columns.astype(str).str.endswith('_change')]
+            df = df.copy()
+            if self.missing_strategy == 'forward_fill':
+                df[columns] = df.groupby('stock_code')[columns].ffill()
+            else:
+                numeric = df[columns].select_dtypes(include='number').columns
+                df[numeric] = df.groupby('stock_code')[numeric].transform(
+                    lambda s: s.interpolate(method='linear')
+                )
 
         return df
 

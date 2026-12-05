@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, cancelJob } from "./api";
+import { ApiError, cancelJob, deleteJob, rerunJob } from "./api";
 
 
 // Transport contract tests use an explicit auth boundary; real local .env files
@@ -80,5 +80,27 @@ describe("API error messages", () => {
     expect(new ApiError(422, { detail: [{ loc: ["body", "years"], msg: "年份无效", input: "private-input" }] }).message).toBe("提交内容有误，请检查公司代码、报告期与分析选项。");
     expect(new ApiError(503, '{"detail":"服务错误",broken').message).toBe("服务暂不可用，请稍后重试。");
     expect(new ApiError(502, "<html>内部服务错误</html>").message).toBe("服务暂时出错，请稍后重试。");
+  });
+});
+
+describe("history mutations", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("reruns the saved server configuration without submitting a replacement body", async () => {
+    const fetcher = vi.fn(async () => jsonResponse({ job_id: "new-id", status: "pending" }, 200));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(rerunJob("old-id")).resolves.toEqual({ job_id: "new-id", status: "pending" });
+    expect(fetcher).toHaveBeenCalledWith("/api/proxy/jobs/old-id/rerun", { method: "POST", headers: expect.any(Headers) });
+  });
+  it("accepts an empty 204 deletion response without trying to parse JSON", async () => {
+    const fetcher = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(deleteJob("old-id")).resolves.toBeUndefined();
+    expect(fetcher).toHaveBeenCalledWith("/api/proxy/jobs/old-id", { method: "DELETE", headers: expect.any(Headers) });
+  });
+  it("preserves refusal statuses so callers can distinguish a missing record from cleanup failure", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ detail: "not found" }, 404)));
+    await expect(deleteJob("old-id")).rejects.toMatchObject({ status: 404 });
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ detail: "busy" }, 429)));
+    await expect(rerunJob("old-id")).rejects.toMatchObject({ status: 429 });
   });
 });

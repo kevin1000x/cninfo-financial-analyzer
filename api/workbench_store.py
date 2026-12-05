@@ -95,6 +95,7 @@ class SupabaseWorkbenchStore:
         self._request("PATCH", JOBS, params={
             "instance_id": f"neq.{self.instance_id}",
             "status": "in.(pending,running)",
+            "deletion_pending": "eq.false",
         }, body={
             "status": "interrupted", "updated_at": now_iso(), "finished_at": now_iso(),
             "error": "服务已重启，此任务中断。已完成的报告状态保留，可重新提交。",
@@ -107,6 +108,7 @@ class SupabaseWorkbenchStore:
         rows = self._rows(self._request("PATCH", JOBS, params={
             "id": f"eq.{job_id}", "user_id": f"eq.{_owner(user_id)}",
             "instance_id": f"eq.{self.instance_id}",
+            "deletion_pending": "eq.false",
         }, body=record, prefer="return=representation"))
         if len(rows) != 1:
             raise StoreUnavailable()
@@ -123,7 +125,24 @@ class SupabaseWorkbenchStore:
         rows = self._rows(self._request("PATCH", JOBS, params={
             "id": f"eq.{job_id}", "user_id": f"eq.{_owner(user_id)}", "status": "eq.done",
             "artifact->>key": f"eq.{artifact['key']}",
+            "deletion_pending": "eq.false",
         }, body={"artifact_status": state, "artifact_error": error}, prefer="return=representation"))
+        if len(rows) != 1:
+            raise StoreUnavailable()
+
+    def begin_delete(self, job_id: str, user_id: str) -> dict:
+        rows = self._rows(self._request("PATCH", JOBS, params={
+            "id": f"eq.{job_id}", "user_id": f"eq.{_owner(user_id)}",
+            "status": "not.in.(pending,running)",
+        }, body={"deletion_pending": True}, prefer="return=representation"))
+        if len(rows) != 1:
+            raise StoreUnavailable()
+        return rows[0]
+
+    def delete_job(self, job_id: str, user_id: str) -> None:
+        rows = self._rows(self._request("DELETE", JOBS, params={
+            "id": f"eq.{job_id}", "user_id": f"eq.{_owner(user_id)}", "deletion_pending": "eq.true",
+        }, prefer="return=representation"))
         if len(rows) != 1:
             raise StoreUnavailable()
 

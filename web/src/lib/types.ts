@@ -76,11 +76,15 @@ export interface JobSnapshot extends ArtifactState {
   download_available?: boolean;
   history_saved?: boolean;
   history_syncing?: boolean;
+  deletion_pending?: boolean;
+  can_rerun?: boolean;
+  rerun_unavailable_reason?: string | null;
   spec: {
     company_codes: string[];
     company_names?: Record<string, string>;
     years: number[];
     report_types: string[];
+    financial_data_source?: "none" | "akshare";
   };
 }
 

@@ -49,6 +49,8 @@ DEFAULT_JOB_TIMEOUT_SECONDS = 10800.0
 # How long the pump blocks waiting for worker output before it re-checks the
 # deadline. Bounds the overshoot of the timeout to well under a second.
 PUMP_POLL_INTERVAL = 0.5
+RERUN_FIELDS = frozenset({"company_codes", "years", "report_types", "financial_data_source",
+                          "financial_data_csv", "delete_pdf", "save_parsed_text"})
 
 
 @dataclass
@@ -100,6 +102,7 @@ class JobState:
     artifact_status: str = "none"
     artifact_error: Optional[str] = None
     artifact_committed: bool = False
+    deletion_pending: bool = False
 
     def __post_init__(self):
         if not self.progress:
@@ -133,9 +136,9 @@ class JobRegistry:
     def reserve(self, spec: JobSpec, owner_id: Optional[str] = None) -> JobState:
         with self._lock:
             if self._running_id is not None:
-                running = self._jobs.get(self._running_id)
-                if running and running.status in {"pending", "running"}:
-                    raise JobAlreadyRunning(self._running_id)
+                # Terminal status can precede attachment persistence/EOF and
+                # worker cleanup. Only release/discard gives up the slot.
+                raise JobAlreadyRunning(self._running_id)
             job = JobState(id=uuid4().hex, spec=spec, owner_id=owner_id)
             self._jobs[job.id] = job
             self._running_id = job.id
@@ -186,18 +189,48 @@ class JobRegistry:
 registry = JobRegistry()
 
 
+def safe_rerun_spec(spec: JobSpec) -> dict:
+    csv_ref = None
+    safe = True
+    if spec.financial_data_csv:
+        approved = Path("examples/financial_data.csv").resolve()
+        if Path(spec.financial_data_csv).resolve() == approved:
+            csv_ref = "examples/financial_data.csv"
+        else:
+            safe = False
+    return {
+        "rerun_spec_version": 1, "rerun_safe": safe,
+        "company_codes": spec.company_codes, "years": spec.years, "report_types": spec.report_types,
+        "company_names": spec.company_names, "financial_data_source": spec.financial_data_source,
+        "financial_data_csv": csv_ref, "delete_pdf": spec.delete_pdf, "save_parsed_text": spec.save_parsed_text,
+    }
+
+
+def history_actions(record: dict, *, worker_active=False) -> dict:
+    pending = bool(record.get("deletion_pending", False))
+    spec = record.get("spec", {})
+    if pending:
+        reason = "任务正在删除，请重试完成删除。"
+    elif worker_active or record["status"] in {"pending", "running"}:
+        reason = "任务仍在运行，请等待结束或先取消。"
+    elif (spec.get("rerun_spec_version") != 1 or not spec.get("rerun_safe")
+          or not RERUN_FIELDS.issubset(spec)):
+        reason = "此历史缺少可复现的完整配置，请重新配置分析。"
+    else:
+        reason = None
+    return {"deletion_pending": pending, "can_rerun": reason is None, "rerun_unavailable_reason": reason}
+
+
 def job_record(job: JobState) -> dict:
     """No local file paths, credentials, or log/trace payloads enter history."""
     return {
         "id": job.id, "user_id": job.owner_id, "instance_id": INSTANCE_ID,
         "status": job.status, "created_at": job.created_at, "updated_at": job.updated_at,
         "started_at": job.started_at, "finished_at": job.finished_at,
-        "spec": {"company_codes": job.spec.company_codes, "years": job.spec.years,
-                 "report_types": job.spec.report_types,
-                 "company_names": job.spec.company_names,
-                 "financial_data_source": job.spec.financial_data_source},
+        "spec": safe_rerun_spec(job.spec),
         "progress": job.progress, "rows": job.rows, "error": job.error,
         "artifact": job.artifact, "artifact_status": job.artifact_status, "artifact_error": job.artifact_error,
+        "deletion_pending": job.deletion_pending,
     }
 
 
@@ -206,8 +239,12 @@ def job_summary(job: JobState) -> dict:
     summary.pop("user_id")
     summary.pop("instance_id")
     summary.update(public_artifact(summary, committed=job.artifact_committed))
+    summary.update(history_actions(summary, worker_active=registry.running_id() == job.id))
     summary["download_available"] = bool(job.status == "done" and (
-        summary["artifact_durable"] or (job.result_path and Path(job.result_path).is_file())))
+        summary["artifact_durable"] or (job.result_path and Path(job.result_path).is_file()))
+        and not job.deletion_pending)
+    if job.deletion_pending:
+        summary["artifact_durable"] = False
     summary["history_saved"] = job.history_saved
     summary["history_syncing"] = job.persistence_lock.locked()
     return summary
@@ -220,6 +257,8 @@ def persist_job_state(job: JobState) -> None:
     # A GET retry and the worker can race. Serialize and take the snapshot only
     # after acquiring the lock, so a slow older retry cannot overwrite 'done'.
     with job.persistence_lock:
+        if job.deletion_pending:
+            return
         job.history_saved = False
         try:
             if job.status == "done" and job.artifact_status != "stored" and (job.result_path or job.rows > 0):
@@ -289,6 +328,9 @@ def _stamp(job: JobState, payload: Dict[str, Any]) -> Dict[str, Any]:
 async def _publish(job: JobState, payload: Dict[str, Any]) -> None:
     """Append to history and fan out to subscribers. Runs on the loop thread,
     so history append + subscribers iteration is atomic w.r.t. subscribe()."""
+    if job.deletion_pending:
+        _close_deleted_streams(job)
+        return
     _stamp(job, payload)
     job.history.append(payload)
     for q in list(job.subscribers):
@@ -304,10 +346,26 @@ async def _publish(job: JobState, payload: Dict[str, Any]) -> None:
         job.finished.set()
 
 
+def _close_deleted_streams(job: JobState) -> None:
+    # Runs on the event loop. A DELETE can win the race after worker release
+    # but before its queued EOF publishes; existing readers must still finish.
+    if job.finished.is_set():
+        return
+    job.finished.set()
+    for queue in job.subscribers:
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait({"type": "eof", "seq": job.event_seq + 1})
+
+
 def _enqueue(loop: asyncio.AbstractEventLoop, job: JobState, payload: Dict[str, Any]) -> None:
     """Thread-safe trigger of _publish from the worker thread.
     Silently drops events if the target loop is gone — happens during
     test teardown and on graceful shutdown."""
+    if job.deletion_pending:
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(_close_deleted_streams, job)
+        return
     if payload.get("type") == "task_progress":
         job.progress = apply_report(job.progress, payload.pop("report"))
         payload["progress"] = job.progress

@@ -51,6 +51,34 @@ it("forwards only allowed personal routes and preserves pagination and the user 
   expect(rejected.status).toBe(405);
 });
 
+it("requires a user token for rerun and deletion, then preserves that token and the empty deletion response", async () => {
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => init?.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ job_id: "new-id", status: "pending" }));
+  vi.stubGlobal("fetch", fetcher);
+  for (const [path, method] of [["jobs/old-id/rerun", "POST"], ["jobs/old-id", "DELETE"]]) {
+    const url = `https://web.example/api/proxy/${path}`;
+    expect((await onRequest({ request: new Request(url, { method }), env: base, params: { path: path.split("/") } })).status).toBe(401);
+    const response = await onRequest({ request: new Request(url, { method, headers: { Authorization: "Bearer account-a", Cookie: "private", "X-Finaudit-Token": "spoof" } }), env: base, params: { path: path.split("/") } });
+    expect(response.status).toBe(method === "DELETE" ? 204 : 200);
+    const [upstream, init] = fetcher.mock.calls.at(-1)!;
+    expect(upstream).toBe(`https://backend.example/${path}`);
+    expect(init?.method).toBe(method);
+    const headers = new Headers(init?.headers);
+    expect(headers.get("Authorization")).toBe("Bearer account-a");
+    expect(headers.has("Cookie")).toBe(false); expect(headers.has("X-Finaudit-Token")).toBe(false);
+    if (method === "DELETE") expect(await response.text()).toBe("");
+  }
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("does not widen deletion or rerun permissions to adjacent paths or methods", async () => {
+  const fetcher = vi.fn(); vi.stubGlobal("fetch", fetcher);
+  for (const [path, method, status] of [["jobs/id/rerun", "GET", 405], ["jobs/id/rerun", "DELETE", 405], ["jobs/id", "POST", 405], ["jobs/id/result", "DELETE", 405], ["jobs/id/stream", "DELETE", 405], ["jobs/id/rerun/extra", "POST", 404], ["jobs/../me", "DELETE", 404]] as const) {
+    const response = await onRequest({ request: new Request(`https://web.example/api/proxy/${path}`, { method, headers: { Authorization: "Bearer account-a" } }), env: base, params: { path: path.split("/") } });
+    expect(response.status).toBe(status);
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
 import { onRequest as auditProxy } from "../../functions/api/audit/[[path]]";
 it("audit keeps service token separate while forwarding user authentication", async () => {
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({})); vi.stubGlobal("fetch", fetcher);

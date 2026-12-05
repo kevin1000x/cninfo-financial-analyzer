@@ -83,6 +83,15 @@ export async function getJob(jobId: string, signal?: AbortSignal): Promise<JobSn
   return asJson<JobSnapshot>(resp);
 }
 
+export async function rerunJob(jobId: string): Promise<CreateJobResponse> {
+  return asJson(await authenticatedFetch(`${BASE}/jobs/${encodeURIComponent(jobId)}/rerun`, { method: "POST" }));
+}
+
+export async function deleteJob(jobId: string): Promise<void> {
+  const response = await authenticatedFetch(`${BASE}/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+  if (!response.ok) throw new ApiError(response.status, await response.text());
+}
+
 export async function listJobs(offset = 0, signal?: AbortSignal): Promise<{ items: JobSummary[]; total: number }> {
   return asJson(await authenticatedFetch(`${BASE}/me/jobs?limit=20&offset=${offset}`, { signal }));
 }

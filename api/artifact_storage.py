@@ -6,7 +6,7 @@ import hashlib
 from io import BytesIO
 from pathlib import Path
 import re
-from uuid import UUID
+from uuid import UUID, uuid4
 from zipfile import BadZipFile, ZipFile
 
 import requests
@@ -141,9 +141,10 @@ class SupabaseArtifactStorage:
         # Verify the stored bytes, including after an ambiguous earlier upload.
         self.download(metadata, owner, job_id)
 
-    def download(self, metadata: dict, owner: str, job_id: str) -> bytes:
+    def download(self, metadata: dict, owner: str, job_id: str, *, fresh: bool = False) -> bytes:
         validate_metadata(metadata, owner, job_id)
-        response = self._request("GET", metadata, stream=True)
+        options = {"params": {"cacheNonce": uuid4().hex}} if fresh else {}
+        response = self._request("GET", metadata, stream=True, **options)
         try:
             if response.status_code != 200:
                 if response.status_code in {400, 404} and self._error_code(response) == "NoSuchKey":
@@ -176,8 +177,9 @@ class SupabaseArtifactStorage:
             response.close()
         # A successful delete response alone is not sufficient evidence. This
         # also makes retry after an ambiguous timeout safe and idempotent.
+        # Bypass CDN bytes that can remain cached after the object is deleted.
         try:
-            self.download(metadata, owner, job_id)
+            self.download(metadata, owner, job_id, fresh=True)
         except ArtifactMissing:
             return
         raise ArtifactUnavailable()

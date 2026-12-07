@@ -17,6 +17,11 @@ cross-service database transaction. Storage deletion is idempotent; a retry can
 finish row cleanup after a timeout or restart. Workers cannot rewrite a marked
 row or re-upload its attachment. A successful deletion is permanent.
 
+The post-delete Storage GET uses a new `cacheNonce` to bypass a previously
+cached download; ordinary downloads keep their normal caching behavior. It
+still requires the exact object-missing response before deleting the database
+row. See [Supabase cache bypass documentation](https://supabase.com/docs/guides/storage/cdn/smart-cdn).
+
 ## Live acceptance protocol
 
 Use a fresh gitignored, owner-restricted QA accounts file. Never add credentials,

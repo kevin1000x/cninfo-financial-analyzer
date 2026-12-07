@@ -378,7 +378,12 @@ def history_actions_fixture(monkeypatch, tmp_path, *, returned_id='b' * 32, stor
     for method in ('check_ownership', 'check_rls', 'check_storage_private'):
         monkeypatch.setattr(item, method, lambda *a, **kw: None)
     monkeypatch.setattr(item, 'capture_artifact', lambda label, value, digest: artifacts.update({label: value}))
-    monkeypatch.setattr(smoke, 'request', lambda *args, **kwargs: response({'code': storage_missing}))
+
+    def storage_request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return response({'code': storage_missing})
+
+    monkeypatch.setattr(smoke, 'request', storage_request)
     return item, calls, deleted, artifacts
 
 
@@ -391,6 +396,8 @@ def test_rerun_delete_only_removes_new_job_and_preserves_source_bytes(monkeypatc
     missing_checks = [(path, kw) for method, path, kw in calls if method == 'GET' and kw.get('expected') == (404,)]
     assert len(missing_checks) == 4
     assert {kw['base'] for _, kw in missing_checks} == {item.base, item.secondary_base}
+    probes = [kw for method, path, kw in calls if method == 'GET' and '/storage/v1/object/' in path]
+    assert len(probes) == 1 and len(probes[0]['params']['cacheNonce']) == 32
 
 
 def test_rerun_returning_source_id_never_reaches_any_delete(monkeypatch, tmp_path):

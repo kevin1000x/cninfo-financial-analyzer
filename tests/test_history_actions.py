@@ -341,6 +341,32 @@ def test_storage_delete_exact_key_and_requires_confirmed_absence(history, monkey
         cloud.delete(source.artifact, ALICE, source.id)
 
 
+def test_storage_delete_bypasses_stale_cached_bytes_with_a_new_nonce_each_time(history, monkeypatch):
+    _, _, _, source, path = history
+    calls = []
+    data = path.read_bytes()
+
+    def request(method, url, **options):
+        calls.append((method, options))
+        if method == "DELETE":
+            return Reply(200, body=[])
+        if options.get("params", {}).get("cacheNonce"):
+            return Reply(400, body={"statusCode": "404", "message": "Object not found"})
+        return Reply(200, data=data)  # The old URL remains cached after deletion.
+
+    monkeypatch.setattr(storage, "http_request", request)
+    cloud = storage.SupabaseArtifactStorage("https://example.test", "sb_secret_fixture")
+    assert cloud.download(source.artifact, ALICE, source.id) == data
+    cloud.delete(source.artifact, ALICE, source.id)
+    cloud.delete(source.artifact, ALICE, source.id)
+    assert cloud.download(source.artifact, ALICE, source.id) == data
+    assert "params" not in calls[0][1] and "params" not in calls[-1][1]
+    nonces = [options["params"]["cacheNonce"] for method, options in calls
+              if method == "GET" and "params" in options]
+    assert len(nonces) == len(set(nonces)) == 2
+    assert all(len(nonce) == 32 and int(nonce, 16) > 0 for nonce in nonces)
+
+
 def test_signed_local_fallback_has_a_bounded_memory_read(history, monkeypatch):
     client, _, remote, source, _ = history
     source.artifact_committed = False

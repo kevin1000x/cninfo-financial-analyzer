@@ -483,6 +483,7 @@ class Smoke:
             self.api("GET", f"/jobs/{child_id}/result", expected=(404,), base=base)
         check(self.owned_records(owner, child_id) == [], "deleted rerun database row still exists")
         missing = request("GET", f"{self.supabase}/storage/v1/object/{ARTIFACT_BUCKET}/{child_key}",
+                          params={"cacheNonce": uuid4().hex},
                           headers=self.admin, actor="admin", expected=(400, 404)).json()
         no_object = missing.get("code") == "NoSuchKey" or missing.get("error") == "NoSuchKey" or (
             str(missing.get("statusCode")) == "404" and missing.get("message") == "Object not found")

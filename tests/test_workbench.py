@@ -41,6 +41,8 @@ class MemoryStore:
     def update_job(self, job_id, user_id, record):
         self.check()
         assert self.jobs[job_id]["user_id"] == user_id
+        if self.jobs[job_id].get("deletion_pending"):
+            raise StoreUnavailable()
         self.jobs[job_id] = deepcopy(record)
 
     def get_job(self, job_id, user_id):
@@ -52,7 +54,22 @@ class MemoryStore:
         self.check()
         row = self.jobs[job_id]
         assert row["user_id"] == user_id and row["artifact"]["key"] == artifact["key"]
+        if row.get("deletion_pending"):
+            raise StoreUnavailable()
         row.update(artifact_status=state, artifact_error=error)
+
+    def begin_delete(self, job_id, user_id):
+        self.check()
+        row = self.jobs[job_id]
+        assert row["user_id"] == user_id and row["status"] not in {"pending", "running"}
+        row["deletion_pending"] = True
+        return deepcopy(row)
+
+    def delete_job(self, job_id, user_id):
+        self.check()
+        row = self.jobs[job_id]
+        assert row["user_id"] == user_id and row["deletion_pending"]
+        del self.jobs[job_id]
 
     def list_jobs(self, user_id, limit, offset):
         self.check()
@@ -338,7 +355,8 @@ def test_restart_reconciliation_only_interrupts_prior_instance_active_records(mo
     store.reconcile_restart()
     args, options = calls[0]
     assert args[0] == "PATCH"
-    assert options["params"] == {"instance_id": "neq.new-instance", "status": "in.(pending,running)"}
+    assert options["params"] == {"instance_id": "neq.new-instance", "status": "in.(pending,running)",
+                                 "deletion_pending": "eq.false"}
     assert options["json"]["status"] == "interrupted"
     assert "progress" not in options["json"]  # retain true completed outcomes
 

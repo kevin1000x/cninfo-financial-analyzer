@@ -106,8 +106,9 @@ class SupabaseArtifactStorage:
             headers["Authorization"] = f"Bearer {self._key}"
         if method == "POST":
             headers.update({"Content-Type": CONTENT_TYPE, "x-upsert": "false"})
+        suffix = "" if method == "DELETE" else "/" + metadata["key"]
         try:
-            return http_request(method, f"{self.url}/storage/v1/object/{BUCKET}/{metadata['key']}",
+            return http_request(method, f"{self.url}/storage/v1/object/{BUCKET}{suffix}",
                                 headers=headers, timeout=HTTP_TIMEOUT, allow_redirects=False, **kwargs)
         except requests.RequestException:
             raise ArtifactUnavailable() from None
@@ -162,6 +163,24 @@ class SupabaseArtifactStorage:
             raise ArtifactUnavailable() from None
         finally:
             response.close()
+
+    def delete(self, metadata: dict, owner: str, job_id: str) -> None:
+        validate_metadata(metadata, owner, job_id)
+        response = self._request("DELETE", metadata, json={"prefixes": [metadata["key"]]})
+        try:
+            if response.status_code not in {200, 204} and not (
+                response.status_code in {400, 404} and self._error_code(response) == "NoSuchKey"
+            ):
+                raise ArtifactUnavailable()
+        finally:
+            response.close()
+        # A successful delete response alone is not sufficient evidence. This
+        # also makes retry after an ambiguous timeout safe and idempotent.
+        try:
+            self.download(metadata, owner, job_id)
+        except ArtifactMissing:
+            return
+        raise ArtifactUnavailable()
 
 
 def get_artifact_storage() -> SupabaseArtifactStorage:

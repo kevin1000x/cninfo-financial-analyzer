@@ -103,8 +103,10 @@ callback fragment to a view route. After `PASSWORD_RECOVERY`, users set their
 new password through `updateUser`.
 
 Enable email/password sign-up and keep email verification enabled. This internal
-team trial does not configure custom SMTP; verify actual email delivery for the
-trial accounts. Public email rollout is outside this trial. Do not disable
+team trial does not configure custom SMTP. Admin-confirmed QA accounts validate
+password sign-in and ownership enforcement, not email delivery. Actual confirmation
+and password-recovery email delivery must be recorded separately for team inboxes;
+public email rollout is outside this trial. Do not disable
 verification to make a smoke test pass. Production acceptance requires the
 new frontend and API deployed with these settings, actual confirmation/recovery
 emails returning to the formal site, and a live two-account isolation check.
@@ -143,13 +145,29 @@ instance against this production database: reconciliation assumes one active
 API instance, including during a local preview. Failed trusted writes are
 exposed as unsaved history, rather than claimed as durable persistence.
 
-For live acceptance, use `scripts/smoke_workbench.py` with a new gitignored
-`--accounts-file .env.qa-artifacts.json`. Wait for a real completed result,
-restart the existing backend, then rerun with the same file and
-`--verify-restart` to compare the downloaded bytes. Finally `--cleanup` removes
-only those fixture-owned Storage objects and test accounts. User deletion does
-not automatically delete Storage objects; any future account-deletion feature
-must remove that user's files through the Storage API before deleting Auth data.
+History supports rerunning a completed, failed, cancelled or interrupted task
+as a new job using its saved configuration. The original record and attachment
+remain unchanged. Running tasks must finish or be cancelled first. New records
+save a versioned, complete rerun specification; older records lacking those fields
+and custom local CSV references require explicit reconfiguration, rather than
+silently using different financial data. Rerunning the same parameters does not
+promise byte-identical analysis if upstream reports or data have changed.
+
+Deleting a task first persists a deletion marker, then removes its exact private
+Storage object through the Storage API, confirms that object is absent, cleans
+its dedicated local output directory, and finally removes the history row.
+Shared report/financial caches and other jobs are untouched. A temporary failure
+returns a retryable error and retains the marked record across restarts. Downloads
+and reruns are blocked while deletion is pending. Apply
+`supabase/migrations/20261202173410_workbench_history_actions.sql` before releasing
+this backend; browser clients retain read-only owner RLS access. Account deletion
+is a separate operation: Auth deletion alone does not remove Storage bytes.
+
+Follow [the history acceptance protocol](docs/HISTORY-ACTIONS.md) for live checks.
+Retain sanitized request logs, actual before/after downloads, their hashes,
+platform restart observations, and release receipts before cleaning QA data.
+`--verify-restart` performs read-only application checks; acquiring new Auth
+sessions is the only required session write. It must not seed the watchlist.
 
 ### Optional local development
 
@@ -294,3 +312,22 @@ failed because AKShare's monthly downloads (1,245,897) were below that project's
 passed. That download-volume condition must not be represented as a passed
 check by this integration. Runtime pins preserve the accepted upstream source, while
 CNINFO CI separately checks the exported service and image compatibility.
+
+
+### Compatible recovery after schema changes
+
+Recover by preparing a reviewed forward fix on current `main`, preserving the
+history/artifact/deletion columns, private bucket and existing objects. Publish
+that new source through the same single-instance HF then Pages procedure. Do not
+blindly restore source `f6c707d` / HF `aa01e89`: that earlier API does not understand
+persistent attachments and can expose internal artifact metadata in owner
+summaries or return expired downloads. An arbitrary old Pages/API pairing is
+also not a validated rollback. Do not down-migrate or drop persistent data to
+make an old binary run. Pause new analysis submissions during an incident if
+needed; do not start a second API against this database.
+
+As of the 2026-12-03 acceptance, production uses the coordinated manual path.
+`workbench-verify` CI and manual publish receipts are independent evidence;
+the presence of `.github/workflows/release.yml` is not evidence that automated production
+publishing has run or that GitHub deployment credentials are configured.
+Framework-detection emails do not authorize changing the hosting topology.

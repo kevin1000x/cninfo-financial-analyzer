@@ -273,6 +273,8 @@ a:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px soli
 .history-panel { overflow: hidden; }
 .history-panel .report-table-wrap { max-height: none; }
 .history-table td { padding-top: 16px; padding-bottom: 16px; }
+.history-actions { display: grid; grid-template-columns: repeat(2, max-content); gap: 4px; align-items: start; }
+.history-action-note { max-width: 190px; white-space: normal; line-height: 1.6; }
 .history-footer { display: flex; gap: 12px; justify-content: space-between; align-items: center; padding: 12px 20px; font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
 .empty-record-icon { display: inline-grid; place-items: center; width: 44px; height: 44px; border: 1px solid var(--border); background: var(--accent-soft); color: var(--accent); border-radius: 8px; font-size: 24px; margin-bottom: 16px; }
 .workspace-loading { min-height: 420px; display: grid; place-items: center; font-size: 13px; color: var(--fg-3); }

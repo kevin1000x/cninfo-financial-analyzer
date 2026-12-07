@@ -38,7 +38,8 @@ def fixture_smoke(tmp_path):
     item.supabase = "https://project.supabase.co"
     item.public_key = "public-test-key"
     item.admin = {"apikey": "server-test-key"}
-    item.tokens = {"alice": "user-session"}
+    item.tokens = {"alice": "user-session", "bob": "other-session"}
+    item.secondary_base = "https://direct.example.invalid"
     item.state = {"created_by": smoke.MARKER, "fixture_id": "fixture-one", "accounts": {
         "alice": {"id": OWNER, "email": "qa@example.invalid", "password": "test-only"},
     }}
@@ -183,8 +184,12 @@ def test_xlsx_check_rejects_magic_bytes_without_real_workbook_and_hashes_exact_b
 def restart_fixture(monkeypatch, tmp_path, *, data=None, resident=False):
     item = fixture_smoke(tmp_path)
     baseline = smoke.xlsx_fingerprint(workbook())
+    before = tmp_path / "before.xlsx"
+    before.write_bytes(workbook())
     item.state["last_job_id"] = JOB
-    item.state["artifacts"] = {JOB: {**baseline, "owner_id": OWNER, "company_names": {"600519": "贵州茅台"}}}
+    item.state["artifacts"] = {JOB: {
+        **baseline, "owner_id": OWNER, "company_names": {"600519": "贵州茅台"}, "evidence_before": str(before),
+    }}
     calls = []
 
     def api(method, path, **kwargs):
@@ -197,17 +202,29 @@ def restart_fixture(monkeypatch, tmp_path, *, data=None, resident=False):
 
     monkeypatch.setattr(item, "api", api)
     monkeypatch.setattr(item, "check_company_history", lambda *args: calls.append("company-history"))
-    monkeypatch.setattr(item, "check_ownership", lambda *args: calls.append("owner-isolation"))
-    monkeypatch.setattr(item, "check_rls", lambda *args: calls.append("database-rls"))
+    monkeypatch.setattr(item, "check_ownership", lambda *args, **kwargs: calls.append("owner-isolation"))
+    monkeypatch.setattr(item, "check_rls", lambda *args, **kwargs: calls.append("database-rls"))
     monkeypatch.setattr(item, "check_storage_private", lambda *args: calls.append("private-storage"))
     return item, calls
 
 
 def test_restart_requires_historical_download_with_identical_hash_and_zip(monkeypatch, tmp_path):
     item, calls = restart_fixture(monkeypatch, tmp_path)
+    original_api = item.api
+    downloads, artifacts = [], {}
+
+    def api(method, path, **kwargs):
+        if path.endswith("/result"):
+            downloads.append(kwargs.get("base"))
+        return original_api(method, path, **kwargs)
+
+    monkeypatch.setattr(item, "api", api)
+    monkeypatch.setattr(item, "capture_artifact", lambda label, data, digest: artifacts.update({label: data}))
     item.verify_restart()
     assert f"/jobs/{JOB}/result" in calls
     assert {"company-history", "owner-isolation", "database-rls", "private-storage"} <= set(calls)
+    assert downloads == [item.base, item.secondary_base]
+    assert artifacts["before"] == artifacts["after"] == artifacts["after-secondary"] == workbook()
     item.save()
     saved = json.loads(item.args.accounts_file.read_text())
     assert saved["artifacts"][JOB]["sha256"] == item.state["artifacts"][JOB]["sha256"]
@@ -235,10 +252,156 @@ def test_rls_checks_select_only_safe_columns_and_deny_internal_artifact(monkeypa
     def request(method, url, **kwargs):
         calls.append((method, url, kwargs))
         params = kwargs.get("params", {})
-        return response([{"id": JOB}] if params.get("id") and params.get("select") != "artifact" else [])
+        if kwargs.get("actor") == "alice" and params.get("select") != "artifact" and method == "GET":
+            return response([{"id": JOB, "user_id": OWNER}] if params.get("id")
+                            else [{"code": "600519", "user_id": OWNER}])
+        return response([])
 
     monkeypatch.setattr(smoke, "request", request)
     item.check_rls(JOB)
     selects = [kw for method, url, kw in calls if method == "GET" and url.endswith("workbench_jobs")]
     assert any(kw.get("params", {}).get("select") == "artifact" and kw["expected"] == (403,) for kw in selects)
     assert all(kw["params"]["select"] in {"id,user_id,status,spec", "artifact"} for kw in selects if "params" in kw)
+    deletion = [(method, kw) for method, _, kw in calls if method == "DELETE"]
+    assert len(deletion) == 1 and deletion[0][1]["actor"] == "alice"
+    assert deletion[0][1]["params"] == {"id": "eq." + JOB}
+    assert deletion[0][1]["expected"] == (401, 403)
+    assert calls[-1][0] == "GET" and calls[-1][2]["params"]["id"] == "eq." + JOB
+
+
+@pytest.mark.parametrize('broken_table', ['workbench_jobs', 'workbench_watchlist'])
+def test_disabled_rls_fails_against_a_proven_existing_owner_row(monkeypatch, tmp_path, broken_table):
+    item = fixture_smoke(tmp_path)
+    calls = []
+
+    def request(method, url, **kwargs):
+        calls.append((url, kwargs))
+        table = url.rsplit('/', 1)[1]
+        owner_row = {'id': JOB, 'user_id': OWNER, 'code': '600519'}
+        visible = kwargs.get('actor') == 'alice' or table == broken_table
+        return response([owner_row] if visible else [])
+
+    monkeypatch.setattr(smoke, 'request', request)
+    with pytest.raises(smoke.SmokeFailure, match='RLS exposed'):
+        item.check_rls(JOB)
+    job_reads = [kw for url, kw in calls if url.endswith('workbench_jobs')]
+    assert job_reads[0]['actor'] == 'alice' and job_reads[1]['actor'] == 'bob'
+    assert job_reads[0]['params'] == job_reads[1]['params']
+    assert job_reads[0]['params']['id'] == 'eq.' + JOB
+
+
+def test_missing_owner_control_cannot_produce_an_empty_set_false_pass(monkeypatch, tmp_path):
+    item = fixture_smoke(tmp_path)
+    calls = []
+    monkeypatch.setattr(smoke, 'request', lambda *a, **kw: calls.append(kw['actor']) or response([]))
+    with pytest.raises(smoke.SmokeFailure, match='owner control'):
+        item.check_rls(JOB)
+    assert calls == ['alice']
+
+
+def test_restart_run_only_reads_existing_watchlists_before_verification(monkeypatch, tmp_path):
+    item = fixture_smoke(tmp_path)
+    item.args = SimpleNamespace(verify_restart=True, verify_history_actions=False, skip_job=False)
+    calls = []
+    monkeypatch.setattr(item, 'prepare_accounts', lambda: calls.append(('AUTH', 'existing-token-refresh')))
+    monkeypatch.setattr(smoke, 'request', lambda method, *a, **kw: calls.append((method, 'anonymous-check')))
+
+    def api(method, path, name='alice', **kwargs):
+        calls.append((method, path))
+        assert method == 'GET'
+        return response({'items': [{'code': '600519' if name == 'alice' else '000001'}]})
+
+    monkeypatch.setattr(item, 'api', api)
+    monkeypatch.setattr(item, 'verify_restart', lambda: calls.append(('VERIFY', 'existing-history')))
+    item.run()
+    assert {method for method, _ in calls} == {'GET', 'AUTH', 'VERIFY'}
+
+
+def test_two_routes_use_bob_for_negative_rerun_and_delete_preserving_owner_controls(monkeypatch, tmp_path):
+    item = fixture_smoke(tmp_path)
+    calls = []
+
+    def request(method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        return response({'id': JOB})
+
+    monkeypatch.setattr(smoke, 'request', request)
+    item.check_ownership(JOB)
+    for base in (item.base, item.secondary_base):
+        selected = [(method, url, kw) for method, url, kw in calls if url.startswith(base + '/')]
+        assert selected[0][0] == 'GET' and selected[0][2]['actor'] == 'alice'
+        writes = [(method, url, kw) for method, url, kw in selected if method in {'POST', 'DELETE'}]
+        assert {(method, url.removeprefix(base)) for method, url, _ in writes} == {
+            ('POST', f'/jobs/{JOB}/cancel'), ('POST', f'/jobs/{JOB}/rerun'), ('DELETE', f'/jobs/{JOB}'),
+        }
+        assert all(kw['actor'] == 'bob' and kw['headers']['Authorization'] == 'Bearer other-session'
+                   and kw['expected'] == (404,) for _, _, kw in writes)
+        assert sum(method == 'GET' and kw.get('actor') == 'alice' for method, _, kw in selected) == 4
+
+
+def history_actions_fixture(monkeypatch, tmp_path, *, returned_id='b' * 32, storage_missing='NoSuchKey'):
+    item = fixture_smoke(tmp_path)
+    data = workbook()
+    fingerprint = smoke.xlsx_fingerprint(data)
+    item.state['last_job_id'] = JOB
+    item.state['artifacts'] = {JOB: {**fingerprint, 'company_names': {'600519': '贵州茅台'}}}
+    spec = {'company_codes': ['600519'], 'years': [2023], 'report_types': ['annual'],
+            'financial_data_source': 'none', 'financial_data_csv': None,
+            'delete_pdf': True, 'save_parsed_text': True, 'company_names': {'600519': '贵州茅台'}}
+    source = {'id': JOB, 'status': 'done', 'spec': spec, 'artifact_durable': True,
+              'can_rerun': True, 'deletion_pending': False}
+    child = {**source, 'id': returned_id}
+    deleted, calls, artifacts = [], [], {}
+
+    def api(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        if method == 'POST':
+            return response({'job_id': returned_id, 'status': 'pending'})
+        if method == 'DELETE':
+            deleted.append(path.rsplit('/', 1)[1])
+            return response()
+        if path.endswith('/result'):
+            return response(content=data)
+        return response(source if path == f'/jobs/{JOB}' else child)
+
+    def records(owner, child_id):
+        if deleted:
+            return []
+        record = stored_record()
+        record['id'] = child_id
+        record['artifact']['key'] = f"{OWNER}/{child_id}/{record['artifact']['sha256']}.xlsx"
+        return [record]
+
+    monkeypatch.setattr(item, 'api', api)
+    monkeypatch.setattr(item, 'owned_records', records)
+    monkeypatch.setattr(item, 'wait_for_artifact', lambda *args: (child, data, fingerprint))
+    for method in ('check_ownership', 'check_rls', 'check_storage_private'):
+        monkeypatch.setattr(item, method, lambda *a, **kw: None)
+    monkeypatch.setattr(item, 'capture_artifact', lambda label, value, digest: artifacts.update({label: value}))
+    monkeypatch.setattr(smoke, 'request', lambda *args, **kwargs: response({'code': storage_missing}))
+    return item, calls, deleted, artifacts
+
+
+def test_rerun_delete_only_removes_new_job_and_preserves_source_bytes(monkeypatch, tmp_path):
+    item, calls, deleted, artifacts = history_actions_fixture(monkeypatch, tmp_path)
+    item.verify_history_actions()
+    assert deleted == ['b' * 32]
+    assert item.state['last_job_id'] == JOB and item.state['history_actions']['completed']
+    assert artifacts['before'] == artifacts['after'] == artifacts['after-secondary'] == workbook()
+    missing_checks = [(path, kw) for method, path, kw in calls if method == 'GET' and kw.get('expected') == (404,)]
+    assert len(missing_checks) == 4
+    assert {kw['base'] for _, kw in missing_checks} == {item.base, item.secondary_base}
+
+
+def test_rerun_returning_source_id_never_reaches_any_delete(monkeypatch, tmp_path):
+    item, _, deleted, _ = history_actions_fixture(monkeypatch, tmp_path, returned_id=JOB)
+    with pytest.raises(smoke.SmokeFailure, match='distinct task'):
+        item.verify_history_actions()
+    assert deleted == []
+
+
+def test_missing_bucket_is_not_accepted_as_deleted_rerun_object(monkeypatch, tmp_path):
+    item, _, _, _ = history_actions_fixture(monkeypatch, tmp_path, storage_missing='NoSuchBucket')
+    with pytest.raises(smoke.SmokeFailure, match='does not prove'):
+        item.verify_history_actions()
+    assert item.state['history_actions']['completed'] is False

@@ -267,6 +267,7 @@ def test_recovery_write_filters_owner_terminal_job_and_exact_immutable_candidate
     assert calls[0][1]["params"] == {
         "id": "eq." + "a" * 32, "user_id": "eq." + ALICE, "status": "eq.done",
         "artifact->>key": "eq.exact-object",
+        "deletion_pending": "eq.false",
     }
 
 

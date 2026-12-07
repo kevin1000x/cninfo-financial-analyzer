@@ -97,14 +97,73 @@ def test_calculate_performance_change(calculator, sample_financial_data):
     assert abs(roa_change.iloc[1] - 0.03) < 1e-10
 
 
-def test_calculate_performance_score(calculator, sample_financial_data):
-    """Test composite performance score calculation"""
-    df = sample_financial_data.copy()
+def test_change_uses_previous_calendar_year_within_company(calculator):
+    financial = pd.DataFrame({
+        'stock_code': ['000001', '000002', '000001', '000001'],
+        'year': [2023, 2022, 2024, 2021],
+        'roa': [0.25, 0.75, 0.375, 0.125],
+    }, index=[11, 27, 15, 30])
 
-    perf_score = calculator.calculate_performance_score(df, 'roa', 'ocf')
+    changes = calculator.calculate_performance_change(financial, 'roa')
 
-    # Should have scores for all but first observation of each company
-    assert len(perf_score) == len(df)
+    assert changes.loc[[11, 27, 30]].isna().all()
+    assert changes.loc[15] == pytest.approx(0.125)
+
+
+def test_duplicate_financial_years_do_not_weight_reports_twice(calculator):
+    financial = pd.DataFrame({
+        'stock_code': ['000001'] * 4,
+        'year': [2022, 2022, 2023, 2023],
+        'roa': [0.25, 0.25, 0.375, 0.375],
+    })
+    tone = pd.DataFrame({'stock_code': ['000001'], 'year': [2023], 'tone_raw': [0.2]})
+    result = calculator.calculate_all_metrics(tone, financial)
+    assert result['perf_score'].tolist() == [0.125]
+
+    financial.loc[0, 'roa'] = 0.5
+    with pytest.raises(ValueError, match="Conflicting roa"):
+        calculator.calculate_all_metrics(tone, financial)
+
+
+@pytest.mark.parametrize(('metrics', 'expected'), [
+    (['roa', 'ocf'], [np.nan, 0, 0, 6, 0.125, np.nan]),
+    (['roa'], [np.nan, 0, np.nan, np.nan, 0.125, np.nan]),
+    (['ocf'], [np.nan, 10, 0, 6, 5, np.nan]),
+    ([], [np.nan] * 6),
+])
+def test_performance_score_uses_only_observed_changes(calculator, metrics, expected):
+    financial = pd.DataFrame({
+        'stock_code': ['000001'] * 6,
+        'year': range(2019, 2025),
+        'roa': [0.25, 0.25, np.nan, 0.5, 0.625, np.nan],
+        'ocf': [10, 20, 20, 26, 31, np.nan],
+    })
+    score = calculator.calculate_performance_score(financial[['stock_code', 'year', *metrics]])
+
+    np.testing.assert_allclose(score, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize('strategy', ['interpolate', 'forward_fill'])
+@pytest.mark.parametrize('method', ['zscore', 'minmax'])
+def test_imputation_never_fills_an_unobserved_performance_change(config, strategy, method):
+    config['metrics'].update(missing_data_strategy=strategy, standardization=method)
+    calculator = MetricsCalculator(config)
+    tone = pd.DataFrame({
+        'stock_code': ['000001'] * 3,
+        'year': [2020, 2022, 2023],
+        'tone_raw': [0.2, 0.9, 0.4],
+    })
+    financial = pd.DataFrame({
+        'stock_code': ['000001'] * 4,
+        'year': [2019, 2020, 2022, 2023],
+        'roa': [0.25, 0.25, 0.5, 0.5],
+    })
+
+    result = calculator.calculate_all_metrics(tone, financial).set_index('year')
+
+    columns = ['roa_change', 'perf_score', 'perf_score_normalized', 'tni']
+    assert result.loc[2022, columns].isna().all()
+    assert (result.loc[[2020, 2023], columns] == 0).all().all()
 
 
 def test_calculate_tni(calculator):

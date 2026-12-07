@@ -85,6 +85,8 @@ export interface JobSnapshot extends ArtifactState {
     years: number[];
     report_types: string[];
     financial_data_source?: "none" | "akshare";
+    financial_data_csv?: string | null;
+    rerun_safe?: boolean;
   };
 }
 

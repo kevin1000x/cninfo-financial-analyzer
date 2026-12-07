@@ -4,6 +4,7 @@ import { useAuth } from "@/lib/authContext";
 import { AuthDialog } from "@/components/AuthPanel";
 import { CheckView } from "@/CheckView";
 import { JobForm } from "@/components/JobForm";
+import { TaskConfiguration } from "@/components/TaskConfiguration";
 import { StreamView } from "@/components/StreamView";
 import { HistoryView } from "@/components/HistoryView";
 import { Button, Logomark } from "@/components/ui";
@@ -68,7 +69,7 @@ function Workbench({ draft, setDraft, onAuthRequest }: { draft: AnalysisDraft; s
     // Keep selected catalogue labels in the initial view. The server owns the
     // saved name snapshot and replaces this transient view on the next read.
     const company_names = Object.fromEntries(draft.stocks.filter(stock => request.company_codes.includes(stock.code)).map(stock => [stock.code, stock.name]));
-    setJob(pendingSnapshot(response, { ...request, company_names }));
+    setJob(pendingSnapshot(response, { ...request, company_names, financial_data_csv: request.financial_data_csv ?? null }));
     setActive(true); setRestoreError(null);
   }, [owner, draft.stocks]);
   const terminal = useCallback(() => setActive(false), []);
@@ -104,7 +105,7 @@ function Workbench({ draft, setDraft, onAuthRequest }: { draft: AnalysisDraft; s
       {view === "batch" && <>
         <section className="page-heading"><div><p className="page-kicker">研究工作台 <span>/</span> 年报分析</p><h1>{job ? "年报分析任务" : "新建年报分析"}</h1><p>找到公司，选择报告期，跟踪分析进度。</p></div><span className="source-badge"><span />巨潮资讯 · 真实公告</span></section>
         <div className="workbench-grid">
-          <JobForm draft={draft} onChange={setDraft} onSubmit={submit} canRun={canRun} disabled={active || restoring} onAuthRequest={onAuthRequest} />
+          {job ? <TaskConfiguration spec={job.spec} /> : <JobForm draft={draft} onChange={setDraft} onSubmit={submit} canRun={canRun} disabled={active || restoring} onAuthRequest={onAuthRequest} />}
           <div className="min-w-0">{restoring ? <div className="workbench-panel workspace-loading" role="status">正在恢复上次的研究任务…</div> : <>
             {restoreError && <div className="restore-notice"><p role="alert">{restoreError}</p><div className="mt-2 flex gap-2"><Button size="sm" onClick={() => { setRestoring(true); setReload(value => value + 1); }}>重试恢复</Button><Button size="sm" variant="ghost" onClick={reset}>开始新分析</Button></div></div>}
             <StreamView key={job?.id ?? "draft"} snapshot={job} preview={derived.items} stocks={draft.stocks} onTerminal={terminal} onReset={reset} />

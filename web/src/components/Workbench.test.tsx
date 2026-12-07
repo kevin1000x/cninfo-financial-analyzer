@@ -9,6 +9,7 @@ import { AuthDialog } from "./AuthPanel";
 import { WatchlistPanel } from "./WatchlistPanel";
 import { HistoryView } from "./HistoryView";
 import { StreamView } from "./StreamView";
+import { TaskConfiguration } from "./TaskConfiguration";
 import type { JobSnapshot, JobSummary } from "@/lib/types";
 import type { StreamEvent } from "@/lib/sse";
 import { ApiError } from "@/lib/api";
@@ -186,6 +187,10 @@ it("opens an older saved batch with server company names while the current selec
   const task = await screen.findByRole("table", { name: "当前批次逐份报告状态" });
   expect(within(task).getByText("贵州茅台")).toBeTruthy();
   expect(within(task).getAllByText("600519")).toHaveLength(1);
+  const configuration = screen.getByRole("region", { name: "当前任务配置" });
+  expect(within(configuration).getByText("贵州茅台")).toBeTruthy();
+  expect(within(configuration).getByText("2023")).toBeTruthy();
+  expect(screen.queryByRole("combobox")).toBeNull();
   expect(screen.queryByRole("button", { name: "移除 贵州茅台" })).toBeNull();
   expect(mocks.streamJob).not.toHaveBeenCalled();
 });
@@ -274,7 +279,7 @@ it.each([410, 503])("refreshes the attachment after download HTTP %s without ass
 });
 
 it("reruns a saved batch once and immediately opens a fresh task without copying old results", async () => {
-  const named = { ...completed, can_rerun: true, spec: { ...completed.spec, company_names: { "600519": "贵州茅台" }, financial_data_source: "akshare" as const } };
+  const named = { ...completed, can_rerun: true, spec: { ...completed.spec, company_names: { "600519": "贵州茅台" }, years: [2021, 2023], report_types: ["annual", "semi_annual"], financial_data_source: "akshare" as const, financial_data_csv: null, delete_pdf: false, save_parsed_text: true } };
   mocks.listJobs.mockResolvedValue({ items: [named], total: 1 });
   let resolve: ((value: { job_id: string; status: "pending" }) => void) | undefined;
   mocks.rerunJob.mockImplementation(() => new Promise(done => { resolve = done; }));
@@ -286,8 +291,13 @@ it("reruns a saved batch once and immediately opens a fresh task without copying
   expect(screen.getByRole("button", { name: "删除" }).hasAttribute("disabled")).toBe(true);
   await act(async () => { resolve?.({ job_id: "new-job", status: "pending" }); });
   const table = await screen.findByRole("table", { name: "当前批次逐份报告状态" });
-  expect(within(table).getByText("贵州茅台")).toBeTruthy();
-  expect(within(table).getByText("等待中")).toBeTruthy();
+  expect(within(table).getAllByText("贵州茅台")).toHaveLength(4);
+  expect(within(table).getAllByText("等待中")).toHaveLength(4);
+  const configuration = screen.getByRole("region", { name: "当前任务配置" });
+  for (const value of ["贵州茅台", "2021", "2023", "年报", "半年报", "包含财务指标（TNI 创新度）", "数据来源：AKShare 年度财务数据"]) expect(within(configuration).getByText(value)).toBeTruthy();
+  expect(within(configuration).queryByText("2022")).toBeNull();
+  expect(configuration.querySelector(".configuration-submit")?.textContent).toContain("共 4 份报告");
+  expect(screen.queryByRole("spinbutton")).toBeNull();
   expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("0");
   expect(loadActiveJobId("user-a")).toBe("new-job");
   expect(mocks.createJob).not.toHaveBeenCalled();
@@ -408,4 +418,59 @@ it("does not restore a download surface for a record awaiting deletion cleanup",
   expect(loadActiveJobId("user-a")).toBeNull();
   expect(screen.queryByRole("button", { name: "下载 xlsx" })).toBeNull();
   expect(mocks.streamJob).not.toHaveBeenCalled();
+});
+
+it("shows a historical specification while keeping the research draft intact for a new analysis", async () => {
+  const user = userEvent.setup();
+  const historical: JobSummary = { ...completed, spec: { company_codes: ["600309"], company_names: { "600309": "万华化学" }, years: [2020, 2023], report_types: ["quarterly"], financial_data_source: "none", financial_data_csv: null } };
+  mocks.listJobs.mockResolvedValue({ items: [historical], total: 1 });
+  mocks.getJob.mockResolvedValue(historical);
+  render(provider(<App />, true));
+  await user.type(screen.getByRole("combobox"), "茅台");
+  await user.click(await screen.findByRole("button", { name: /600519.*贵州茅台.*SH/ }));
+  fireEvent.change(screen.getByRole("spinbutton", { name: "起始年份" }), { target: { value: "2022" } });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "结束年份" }), { target: { value: "2024" } });
+  await user.click(screen.getByRole("checkbox", { name: /TNI 创新度/ }));
+  await user.click(screen.getByRole("link", { name: "我的记录" }));
+  await user.click(await screen.findByRole("button", { name: "查看" }));
+  const configuration = await screen.findByRole("region", { name: "当前任务配置" });
+  for (const value of ["万华化学", "2020", "2023", "季报", "不含财务指标"]) expect(within(configuration).getByText(value)).toBeTruthy();
+  expect(within(configuration).queryByText("贵州茅台")).toBeNull();
+  expect(screen.queryByRole("spinbutton")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "新分析" }));
+  expect(screen.queryByRole("region", { name: "当前任务配置" })).toBeNull();
+  expect(screen.getByRole("button", { name: "移除 贵州茅台" })).toBeTruthy();
+  expect(screen.getByRole("spinbutton", { name: "起始年份" })).toHaveProperty("value", "2022");
+  expect(screen.getByRole("spinbutton", { name: "结束年份" })).toHaveProperty("value", "2024");
+  expect(screen.getByRole("checkbox", { name: /TNI 创新度/ })).toHaveProperty("checked", true);
+  expect(loadActiveJobId("user-a")).toBeNull();
+});
+
+it("restores the saved task configuration on reload and returns to a blank draft after reset", async () => {
+  const user = userEvent.setup();
+  saveActiveJobId(completed.id, "user-a");
+  mocks.getJob.mockResolvedValue({ ...completed, spec: { ...completed.spec, company_names: { "600519": "贵州茅台" }, years: [2021, 2023] } });
+  render(provider(<App />, true));
+  const configuration = await screen.findByRole("region", { name: "当前任务配置" });
+  expect(within(configuration).getByText("贵州茅台")).toBeTruthy();
+  expect(within(configuration).getByText("2021")).toBeTruthy();
+  expect(within(configuration).getByText("2023")).toBeTruthy();
+  expect(within(configuration).queryByText("2022")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "新分析" }));
+  expect(screen.getByRole("combobox")).toHaveProperty("value", "");
+  expect(screen.queryByRole("button", { name: "移除 贵州茅台" })).toBeNull();
+  expect(loadActiveJobId("user-a")).toBeNull();
+});
+
+it("shows financial metric settings without exposing stored paths or inventing missing settings", () => {
+  const view = render(<TaskConfiguration spec={{ ...completed.spec, financial_data_csv: "/private/financial.csv", financial_data_source: "akshare" }} />);
+  expect(screen.getByText("包含财务指标（TNI 创新度）")).toBeTruthy();
+  expect(screen.getByText("数据来源：已配置财务数据文件")).toBeTruthy();
+  expect(screen.queryByText("数据来源：AKShare 年度财务数据")).toBeNull();
+  expect(document.body.textContent).not.toContain("/private/");
+  view.rerender(<TaskConfiguration spec={{ ...completed.spec, financial_data_source: "none", financial_data_csv: null }} />);
+  expect(screen.getByText("不含财务指标")).toBeTruthy();
+  view.rerender(<TaskConfiguration spec={completed.spec} />);
+  expect(screen.getByText("是否附财务指标未记录")).toBeTruthy();
+  expect(screen.getAllByText("600519")).toHaveLength(1);
 });

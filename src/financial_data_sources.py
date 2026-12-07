@@ -218,7 +218,7 @@ class CachedFinancialDataProvider:
         if not company_codes or not requested_years:
             return empty_metrics()
 
-        required_years = sorted({min(requested_years) - 1, *requested_years})
+        required_years = sorted({year for target in requested_years for year in (target - 1, target)})
         normalized_codes = [str(code).strip().zfill(6) for code in company_codes]
         try:
             cached = normalize_metrics(

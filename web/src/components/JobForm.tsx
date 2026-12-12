@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useState } from "react";
 import type { CreateJobRequest } from "@/lib/types";
 import type { AnalysisDraft } from "@/lib/workbench";
@@ -33,7 +34,7 @@ export function JobForm({ draft, onChange, onSubmit, canRun, disabled, onAuthReq
     finally { setSubmitting(false); }
   }
   return <form onSubmit={submit} className="workbench-panel configuration-panel" aria-label="分析配置">
-    <div className="panel-heading"><h2>选择公司</h2><span className="eyebrow">01 / 分析配置</span></div>
+    <div className="panel-heading"><h2><Icon name="settings" size={19} />选择公司</h2><span className="eyebrow">分析配置</span></div>
     <fieldset disabled={disabled || submitting} className="min-w-0 space-y-5 border-0 p-0">
       <StockPicker selected={draft.stocks} onChange={stocks => update({ stocks })} />
       <details className="batch-input">
@@ -60,10 +61,10 @@ export function JobForm({ draft, onChange, onSubmit, canRun, disabled, onAuthReq
     {derived.error && <p role="alert" className="inline-error">{derived.error}</p>}
     <div className="configuration-submit">
       <p><strong>{derived.codes.length}</strong> 家公司 <span>×</span> <strong>{derived.years.length}</strong> 年<br /><span className="text-fg-3">共 <strong>{derived.total}</strong> 份报告</span></p>
-      <Button type="submit" variant="primary" disabled={submitting || disabled || (canRun && (!derived.total || !!derived.error))}>{submitting ? "提交中…" : "开始分析"}<span aria-hidden="true">↗</span></Button>
+      <Button type="submit" variant="primary" disabled={submitting || disabled || (canRun && (!derived.total || !!derived.error))}>{submitting ? "提交中…" : "开始分析"}<Icon name="arrowRight" /></Button>
     </div>
     {error && <p role="alert" className="inline-error">{error}</p>}
     {disabled && <p role="status" className="text-xs text-fg-3">当前批次处理中，结束后可以开始新的分析。</p>}
-    <p className="scope-note"><span aria-hidden="true">ⓘ</span> 分析覆盖与核查覆盖独立；可核查范围以已核对数据为准。</p>
+    <p className="scope-note"><Icon name="info" size={15} /> 分析覆盖与核查覆盖独立；可核查范围以已核对数据为准。</p>
   </form>;
 }

@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useEffect, useId, useRef, useState } from "react";
 import { supabase, AUTH_REDIRECT_URL } from "@/lib/auth";
 import { useAuth } from "@/lib/authContext";
@@ -75,7 +76,7 @@ export function AuthDialog({ open, onClose }: { open: boolean; onClose(): void }
   const title = recovering ? "设置新密码" : session ? "研究账户" : mode === "register" ? "创建研究账户" : mode === "recover" ? "找回密码" : "登录工作台";
   return <dialog ref={dialog} className="account-dialog" aria-labelledby={titleId} onCancel={event => { if (busy || recovering) event.preventDefault(); close(); }} onClick={event => { if (event.target === event.currentTarget && !recovering) close(); }}>
     <div className="account-content">
-      <button type="button" className="dialog-close" onClick={close} disabled={busy} aria-label={recovering ? "取消密码恢复并退出会话" : "关闭账户弹窗"}>×</button>
+      <button type="button" className="dialog-close" onClick={close} disabled={busy} aria-label={recovering ? "取消密码恢复并退出会话" : "关闭账户弹窗"}><Icon name="close" size={18} /></button>
       <div className="account-heading"><Logomark className="mx-auto mb-4 h-9 w-9" /><h2 id={titleId}>{title}</h2><p>{session && !recovering ? "你的研究清单与分析记录" : mode === "recover" && !recovering ? "通过邮箱安全重设密码" : "保存研究，随时继续"}</p></div>
       {session && !recovering ? <div><p className="account-email">{session.user.email}</p><p className="my-5 text-sm leading-relaxed text-fg-3">任务历史和自选公司仅对当前账户可见。</p><Button className="w-full" onClick={() => void signOut()} disabled={busy}>{busy ? "退出中…" : "退出登录"}</Button></div>
         : !supabase ? <p role="status" className="scope-note">登录服务尚未配置。可以先浏览工作台和公司目录。</p>

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AskForm } from "@/components/AskForm";
 import { CoveragePanel } from "@/components/CoveragePanel";
 import { VerdictList } from "@/components/VerdictList";
-import { Chip } from "@/components/ui";
+import { Icon } from "@/components/Icon";
+import { Button } from "@/components/ui";
 import {
   getCoverage,
   verify,
@@ -28,7 +29,9 @@ const MAX_VERIFY_BYTES = 8000;
 export function CheckView() {
   const [coverage, setCoverage] = useState<Coverage | null>(null);
   const [coverageError, setCoverageError] = useState<string | null>(null);
+  const [coverageRequest, setCoverageRequest] = useState(0);
   const [text, setText] = useState("");
+  const input = useRef<HTMLTextAreaElement>(null);
   const [result, setResult] = useState<VerifyResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -38,22 +41,24 @@ export function CheckView() {
     const ctl = new AbortController();
     void (async () => {
       try {
-        setCoverage(await getCoverage(ctl.signal));
+        const data = await getCoverage(ctl.signal);
+        if (!ctl.signal.aborted) setCoverage(data);
       } catch (err) {
         if (ctl.signal.aborted) return;
         setCoverageError(err instanceof Error ? err.message : String(err));
       }
     })();
     return () => ctl.abort();
-  }, []);
+  }, [coverageRequest]);
 
   useEffect(() => () => inflight.current?.abort(), []);
 
   const submit = useCallback(async (t: string) => {
-    inflight.current?.abort();
+    if (inflight.current) return;
     const ctl = new AbortController();
     inflight.current = ctl;
     setBusy(true);
+    setResult(null);
     setError(null);
     try {
       const resp = await verify(t, ctl.signal);
@@ -64,82 +69,91 @@ export function CheckView() {
       // "核不了" arrives as 200 + a report. Anything landing here is
       // transport, not the service declining — say which. Conflating them is
       // exactly the confusion this product exists to prevent.
-      setResult(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      inflight.current = null;
       if (!ctl.signal.aborted) setBusy(false);
     }
   }, []);
 
-  const pick = useCallback((code: string, year: number) => {
-    setText(`${code} ${year} 年的资产负债率是多少？`);
-  }, []);
+  function edit(next: string) {
+    if (next === text) return;
+    // A verdict must always refer to the text still visible in the editor.
+    setText(next);
+    setResult(null);
+    setError(null);
+  }
+
+  function pick(code: string, year: number) {
+    edit(`${code} ${year} 年的资产负债率是多少？`);
+    input.current?.focus();
+  }
 
   const report = result?.report ?? null;
 
   return (
-    <div className="flex flex-col gap-6">
-      <section>
-        <h1 className="text-[28px] leading-tight font-semibold tracking-tight text-balance">
-          结论核查
-        </h1>
-        <p className="mt-2 max-w-xl text-sm leading-relaxed text-fg-2 text-pretty">
-          把一段财报分析结论粘进来 —— 券商 AI、问财、雪球，或者任何一个大模型写的。
-          系统把它拆成可核声明<span className="font-medium text-fg">逐条判定</span>
-          ，每一条都附一条可独立复核的证据链：用了哪张表、哪个口径、读到的字段取值是多少、
-          年报原文的 SHA-256 是什么。
-          {/*
-            What this page must never say: "经复核验证", or an agreement rate.
-            The evidence-chain review (H2) has not passed with the numbers this
-            page would be quoting, and claiming a result we don't have would be
-            the exact failure this product exists to prevent.
-          */}
-        </p>
-        <p className="mt-2 max-w-xl text-sm leading-relaxed text-fg-2 text-pretty">
-          <span className="font-medium text-fg">「核不了」是正当输出，不是失败。</span>
-          覆盖面窄是刻意的 —— 换来的是每一个能核的数都有人逐字段核对并签过字。
-        </p>
-        <div className="mt-4 flex flex-wrap gap-2">
-          <Chip>数据源 · 巨潮年报原文</Chip>
-          <Chip>逐字段人工核对</Chip>
-          <Chip>核不了也说清为什么</Chip>
+    <>
+      <section className="page-heading">
+        <div>
+          <h1>财报核查</h1>
+          <p>选择公司和年份填入示例，或粘贴一段结论，逐条核对年报原文与计算依据。</p>
         </div>
       </section>
 
-      {/* Scope before input. See the note in CoveragePanel. */}
-      <CoveragePanel coverage={coverage} error={coverageError} onPick={pick} />
+      {/* Coverage stays first at all widths. Lock the example buttons too so
+          that a late response cannot be attributed to a different company. */}
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] lg:gap-5">
+        <fieldset
+          disabled={busy}
+          className="min-w-0 wrap-anywhere lg:max-h-[32rem] lg:overflow-y-auto [&_button]:min-h-10 [&_h2]:text-sm [&_h2]:font-semibold [&_h2]:tracking-normal [&_h2]:text-fg"
+        >
+          <legend className="sr-only">可核查的公司和年份</legend>
+          <CoveragePanel coverage={coverage} error={coverageError} onPick={pick} />
+          {coverageError && (
+            <Button
+              type="button"
+              size="sm"
+              className="mt-3"
+              onClick={() => {
+                setCoverageError(null);
+                setCoverageRequest(request => request + 1);
+              }}
+            >
+              重新读取覆盖清单
+            </Button>
+          )}
+        </fieldset>
 
-      <AskForm
-        value={text}
-        onChange={setText}
-        onSubmit={submit}
-        busy={busy}
-        maxBytes={MAX_VERIFY_BYTES}
-        label="粘一段结论，或者直接问一个问题"
-        placeholder="例如：贵州茅台 2023 年净利率 50.6%，同比提升 1.2 个百分点，盈利能力持续增强。"
-        submitLabel="核一遍"
-        busyLabel="正在核…"
-        emptyHint="先粘一段结论，或写一个问题。"
-        hint="只接受一段文字 —— 没有文件上传，不收你自己的报表"
-        rows={4}
-      />
+        <AskForm
+          inputRef={input}
+          value={text}
+          onChange={edit}
+          onSubmit={submit}
+          busy={busy}
+          maxBytes={MAX_VERIFY_BYTES}
+          label="财报结论或问题"
+          placeholder="例如，贵州茅台 2023 年的资产负债率是多少？"
+          submitLabel="开始核查"
+          busyLabel="核查中…"
+          emptyHint="先粘一段结论，或写一个问题。"
+          hint="请写明公司、年份和指标。仅支持文本，请勿粘贴私人报表。"
+          rows={6}
+        />
+      </div>
 
-      <div aria-live="polite" aria-busy={busy}>
+      <div aria-live="polite" aria-busy={busy} className="mt-5 wrap-anywhere">
         {error ? (
           <div
             role="alert"
             className="rounded-[10px] border border-red-500/30 bg-surface p-4 shadow-[var(--shadow-panel)]"
           >
             <div className="text-sm font-medium text-red-600 dark:text-red-400">
-              没能问到服务
+              未能完成核查
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-fg-2">
               {error}
               <br />
-              这是<span className="font-medium text-fg">连不上</span>
-              ，不是「它核不了」—— 核不了会带着理由正常返回。
-              <br />
-              请稍后重试。已输入的结论会保留在当前页面。
+              未收到核查结果。已保留输入，请稍后重试。
             </p>
           </div>
         ) : null}
@@ -154,7 +168,7 @@ export function CheckView() {
             */}
             <header className="border-b border-border px-4 py-3.5">
               <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1.5">
-                <span className="text-xs font-medium tracking-widest text-fg-4 uppercase">
+                <span className="text-sm font-medium text-fg-2">
                   我把这段话读成
                 </span>
                 <span className="text-base font-semibold text-fg">
@@ -168,7 +182,7 @@ export function CheckView() {
               </div>
               {report.read_as === "QUESTION" ? (
                 <p className="mt-1.5 text-xs leading-relaxed text-fg-2">
-                  这段话里没有待核的数值，所以它是一个提问 —— 走的是问答路径。
+                  这段话里没有待核的数值，系统将按提问处理。
                 </p>
               ) : null}
             </header>
@@ -186,21 +200,27 @@ export function CheckView() {
             ) : null}
 
             <div className="px-4 py-3.5">
-              <h3 className="text-xs font-medium tracking-widest text-fg-4 uppercase">
+              <h2 className="flex items-center gap-2 text-sm font-semibold">
+                <Icon name="file" size={16} />
                 核查报告与证据链
-              </h3>
+              </h2>
               {/*
                 Verbatim server output. `whitespace-pre-wrap` keeps the
                 server's own line breaks and indentation — they carry the
                 structure, and re-flowing here would destroy the alignment.
               */}
-              <pre className="log-scroll mt-2.5 max-h-[32rem] overflow-auto rounded-md border border-border bg-surface-2 p-3 font-mono text-xs leading-[1.75] whitespace-pre-wrap text-fg-2">
+              <pre
+                tabIndex={0}
+                role="region"
+                aria-label="核查报告原文"
+                className="log-scroll mt-2.5 max-h-[32rem] overflow-auto rounded-md border border-border bg-surface-2 p-3 font-mono text-xs leading-[1.75] whitespace-pre-wrap text-fg-2 focus-visible:outline-accent"
+              >
                 {result?.page}
               </pre>
             </div>
           </article>
         ) : null}
       </div>
-    </div>
+    </>
   );
 }

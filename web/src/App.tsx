@@ -1,3 +1,4 @@
+import { ServiceNotice } from "@/components/ServiceNotice";
 import { useCallback, useEffect, useState } from "react";
 import { authRequired } from "@/lib/auth";
 import { useAuth } from "@/lib/authContext";
@@ -7,6 +8,7 @@ import { JobForm } from "@/components/JobForm";
 import { TaskConfiguration } from "@/components/TaskConfiguration";
 import { StreamView } from "@/components/StreamView";
 import { HistoryView } from "@/components/HistoryView";
+import { Icon } from "@/components/Icon";
 import { Button, Logomark } from "@/components/ui";
 import { createJob, getJob, rerunJob } from "@/lib/api";
 import { loadActiveJobId, saveActiveJobId } from "@/lib/jobStore";
@@ -49,10 +51,11 @@ function Workbench({ draft, setDraft, onAuthRequest }: { draft: AnalysisDraft; s
   }, []);
   useEffect(() => {
     const stored = canRun ? loadActiveJobId(owner) : null;
-    if (!stored) return;
     const controller = new AbortController();
-    void getJob(stored, controller.signal).then(snapshot => {
-      if (!controller.signal.aborted && loadActiveJobId(owner) === stored) {
+    // A different tab can clear the ID while a retry is being mounted.
+    const pending = stored ? getJob(stored, controller.signal) : Promise.resolve(null);
+    void pending.then(snapshot => {
+      if (snapshot && !controller.signal.aborted && loadActiveJobId(owner) === stored) {
         if (snapshot.deletion_pending) {
           saveActiveJobId(null, owner); setJob(null); setActive(false);
           setRestoreError("这条记录的删除尚未完成，请到“我的记录”重试删除。");
@@ -70,10 +73,15 @@ function Workbench({ draft, setDraft, onAuthRequest }: { draft: AnalysisDraft; s
     // saved name snapshot and replaces this transient view on the next read.
     const company_names = Object.fromEntries(draft.stocks.filter(stock => request.company_codes.includes(stock.code)).map(stock => [stock.code, stock.name]));
     setJob(pendingSnapshot(response, { ...request, company_names, financial_data_csv: request.financial_data_csv ?? null }));
-    setActive(true); setRestoreError(null);
+    setActive(isActive(response.status)); setRestoreError(null);
   }, [owner, draft.stocks]);
   const terminal = useCallback(() => setActive(false), []);
   function reset() { saveActiveJobId(null, owner); setJob(null); setActive(false); setRestoreError(null); }
+  function retryRestore() {
+    if (!loadActiveJobId(owner)) { setRestoreError(null); return; }
+    setRestoring(true);
+    setReload(value => value + 1);
+  }
   async function openHistory(summary: JobSummary) {
     const snapshot = await getJob(summary.id);
     if (snapshot.deletion_pending) throw new Error("这条记录的删除尚未完成，请刷新列表后重试删除。");
@@ -97,30 +105,51 @@ function Workbench({ draft, setDraft, onAuthRequest }: { draft: AnalysisDraft; s
   }
   return <div className="application-shell"><a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus(); }}>跳到工作区</a>
     <header className="app-header"><div className="app-header-inner">
-      <a href="#/" className="brand" aria-label="年报分析工作台首页"><Logomark className="h-7 w-7 shrink-0" /><span>年报分析工作台</span><small>CNINFO / FinAudit</small></a>
-      <nav aria-label="工作台导航">{VIEWS.map(item => <a key={item.id} href={item.href} aria-current={view === item.id ? "page" : undefined}>{item.label}</a>)}</nav>
-      <button type="button" className="account-trigger" onClick={onAuthRequest}>{session ? <><span className="account-avatar">{(session.user.email ?? "研").slice(0, 1).toUpperCase()}</span><span>我的账户</span></> : <><span>登录</span><span className="text-fg-4">/</span><span>注册</span></>}</button>
+      <a href="#/" className="brand" aria-label="年报分析工作台首页"><Logomark className="h-9 w-9 shrink-0" /><span>年报分析工作台<small>CNINFO / FinAudit</small></span></a>
+      <nav aria-label="工作台导航">{VIEWS.map(item => <a key={item.id} href={item.href} aria-current={view === item.id ? "page" : undefined}><Icon name={item.id} size={17} />{item.label}</a>)}</nav>
+      <button type="button" className="account-trigger" onClick={onAuthRequest}>{session ? <><span className="account-avatar">{(session.user.email ?? "研").slice(0, 1).toUpperCase()}</span><span>我的账户</span></> : <><Icon name="user" size={17} /><span>登录</span><span className="text-fg-4">/</span><span>注册</span></>}</button>
     </div></header>
     <main id="main-content" tabIndex={-1} className="workbench-main">
+      {authRequired && <ServiceNotice />}
       {view === "batch" && <>
-        <section className="page-heading"><div><p className="page-kicker">研究工作台 <span>/</span> 年报分析</p><h1>{job ? "年报分析任务" : "新建年报分析"}</h1><p>找到公司，选择报告期，跟踪分析进度。</p></div><span className="source-badge"><span />巨潮资讯 · 真实公告</span></section>
+        <section className="page-heading"><div><h1>{job ? "年报分析任务" : "新建年报分析"}</h1><p>{job ? "查看这批报告的处理状态和分析结果。" : "选择公司与报告期，分析年报文本并导出 Excel。"}</p></div><span className="source-badge"><Icon name="file" />巨潮资讯公告</span></section>
         <div className="workbench-grid">
           {job ? <TaskConfiguration spec={job.spec} /> : <JobForm draft={draft} onChange={setDraft} onSubmit={submit} canRun={canRun} disabled={active || restoring} onAuthRequest={onAuthRequest} />}
           <div className="min-w-0">{restoring ? <div className="workbench-panel workspace-loading" role="status">正在恢复上次的研究任务…</div> : <>
-            {restoreError && <div className="restore-notice"><p role="alert">{restoreError}</p><div className="mt-2 flex gap-2"><Button size="sm" onClick={() => { setRestoring(true); setReload(value => value + 1); }}>重试恢复</Button><Button size="sm" variant="ghost" onClick={reset}>开始新分析</Button></div></div>}
+            {restoreError && <div className="restore-notice"><p role="alert">{restoreError}</p><div className="mt-2 flex gap-2">{loadActiveJobId(owner) && <Button size="sm" onClick={retryRestore}>重试恢复</Button>}<Button size="sm" variant="ghost" onClick={reset}>开始新分析</Button></div></div>}
             <StreamView key={job?.id ?? "draft"} snapshot={job} preview={derived.items} stocks={draft.stocks} onTerminal={terminal} onReset={reset} />
           </>}</div>
         </div>
-        <a className="audit-bridge" href="#/audit"><div><h2>财报核查</h2><p>原句 <span>→</span> 口径 <span>→</span> 原始字段 <span>→</span> 计算结果 <span>→</span> 原文位置</p></div><span className="audit-bridge-action">进入核查 <span aria-hidden="true">↗</span></span><small>仅限已有证据覆盖的公司与年份</small></a>
+        <a className="audit-bridge" href="#/audit"><div><h2><Icon name="audit" size={19} />财报核查</h2><p>原句 <span>→</span> 口径 <span>→</span> 原始字段 <span>→</span> 计算结果 <span>→</span> 原文位置</p></div><span className="audit-bridge-action">进入核查 <Icon name="arrowUpRight" /></span><small>仅限已有证据覆盖的公司与年份</small></a>
       </>}
-      {view === "audit" && (canRun ? <div className="audit-page"><CheckView /></div> : <AccountGate title="财报核查" detail="登录后核查财报结论，查看每条结论的原始字段与计算依据。" onAuthRequest={onAuthRequest} />)}
-      {view === "history" && <><section className="page-heading"><div><p className="page-kicker">研究工作台 <span>/</span> 我的记录</p><h1>继续你的研究</h1><p>每一批分析，都有迹可循。</p></div></section>{session ? <HistoryView onOpen={openHistory} onRerun={rerunHistory} onDeleted={deletedHistory} onDeletePending={deletedHistory} running={active || restoring} /> : <AccountGate title="保存每一次研究" detail="登录后，任务记录与自选公司会跟随你的研究账户保存。" onAuthRequest={onAuthRequest} />}</>}
+      {view === "audit" && (canRun ? <div className="audit-page"><CheckView /></div> : <AccountGate view="audit" onAuthRequest={onAuthRequest} />)}
+      {view === "history" && (session ? <>
+        <section className="page-heading">
+          <div><h1>我的记录</h1><p>查看分析进度、下载结果，或按原配置重新运行。</p></div>
+          <a className="workbench-link" href="#/"><Icon name="batch" />返回分析台</a>
+        </section>
+        <HistoryView onOpen={openHistory} onRerun={rerunHistory} onDeleted={deletedHistory}
+          onDeletePending={deletedHistory} running={active || restoring} />
+      </> : <AccountGate view="history" onAuthRequest={onAuthRequest} />)}
     </main>
     <footer className="app-footer"><p>数据来源：巨潮资讯网（CNINFO）<span>·</span>分析结果仅供研究参考</p><a href="https://github.com/kevin1000x/cninfo-financial-analyzer" target="_blank" rel="noreferrer">项目与方法 ↗</a></footer>
   </div>;
 }
-function AccountGate({ title, detail, onAuthRequest }: { title: string; detail: string; onAuthRequest(): void }) {
-  return <section className="workbench-panel account-gate"><Logomark className="mx-auto mb-5 h-10 w-10" /><h2>{title}</h2><p>{detail}</p><Button variant="primary" onClick={onAuthRequest}>登录 / 注册</Button></section>;
+function AccountGate({ view, onAuthRequest }: { view: "audit" | "history"; onAuthRequest(): void }) {
+  const history = view === "history";
+  return <section className="workbench-panel account-gate">
+    <div className="gate-content">
+      <span className="gate-label"><Icon name={view} />{history ? "我的记录" : "财报核查"}</span>
+      <h1>{history ? "继续你的研究" : "核查财报结论"}</h1>
+      <p>{history ? "登录后查看已保存的分析记录，下载结果，或沿用原来的公司和报告期重新分析。"
+        : "登录后粘贴财报结论，逐条核对数字、计算口径和年报原文出处。"}</p>
+      <div className="gate-actions">
+        <Button variant="primary" onClick={onAuthRequest}>登录 / 注册 <Icon name="arrowRight" /></Button>
+        <a href="#/">浏览年报分析</a>
+      </div>
+    </div>
+    <img alt="" width="600" height="400" src={history ? "/art/archive.jpg" : "/art/audit.jpg"} />
+  </section>;
 }
 export default function SessionApp() {
   const { session, ready } = useAuth();

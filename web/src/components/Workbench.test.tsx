@@ -417,6 +417,7 @@ it("does not restore a download surface for a record awaiting deletion cleanup",
   expect(await screen.findByText("这条记录的删除尚未完成，请到“我的记录”重试删除。")).toBeTruthy();
   expect(loadActiveJobId("user-a")).toBeNull();
   expect(screen.queryByRole("button", { name: "下载 xlsx" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "重试恢复" })).toBeNull();
   expect(mocks.streamJob).not.toHaveBeenCalled();
 });
 
@@ -473,4 +474,45 @@ it("shows financial metric settings without exposing stored paths or inventing m
   view.rerender(<TaskConfiguration spec={completed.spec} />);
   expect(screen.getByText("是否附财务指标未记录")).toBeTruthy();
   expect(screen.getAllByText("600519")).toHaveLength(1);
+});
+
+it("filters only this page by all terms, including hidden companies and normalized batch IDs", async () => {
+  const user = userEvent.setup();
+  const named = {
+    ...completed, id: "abc-z905",
+    spec: { ...completed.spec, company_codes: ["600001", "600002", "600519"],
+      company_names: { "600519": "贵州茅台", "699999": "不在当前批次" } },
+  };
+  mocks.listJobs.mockResolvedValueOnce({ items: [completed, named], total: 21 })
+    .mockResolvedValueOnce({ items: [{ ...completed, id: "last-job" }], total: 21 });
+  render(provider(<HistoryView onOpen={vi.fn()} onDeleted={vi.fn()} onRerun={vi.fn()} />));
+  await screen.findByText("批次 abc-z905");
+  const input = screen.getByRole("searchbox");
+  await user.type(input, "ＡＢＣ　茅台 ２０２３ 600519");
+  expect(screen.getByText("本页匹配 1 / 2 个批次")).toBeTruthy();
+  expect(screen.queryByText("批次 saved-jo")).toBeNull();
+  await user.clear(input);
+  await user.type(input, "不在当前批次");
+  expect(screen.getByText("本页没有匹配的记录")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "清除筛选" }));
+  expect(screen.getByText("批次 saved-jo")).toBeTruthy();
+  await user.type(input, "ABC");
+  expect(mocks.listJobs).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole("button", { name: "下一页" }));
+  expect(await screen.findByText("批次 last-job")).toBeTruthy();
+  expect((input as HTMLInputElement).value).toBe("");
+  expect(mocks.listJobs).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the form usable if another tab removes the saved job before retry", async () => {
+  const user = userEvent.setup();
+  saveActiveJobId(completed.id, "user-a");
+  mocks.getJob.mockRejectedValue(new Error("读取超时"));
+  render(provider(<App />, true));
+  const retry = await screen.findByRole("button", { name: "重试恢复" });
+  saveActiveJobId(null, "user-a");
+  await user.click(retry);
+  expect(screen.queryByText("正在恢复上次的研究任务…")).toBeNull();
+  expect(screen.getByRole("combobox").matches(":disabled")).toBe(false);
+  expect(mocks.getJob).toHaveBeenCalledTimes(1);
 });

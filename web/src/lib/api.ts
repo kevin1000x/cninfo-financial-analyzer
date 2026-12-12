@@ -67,24 +67,52 @@ function apiErrorMessage(status: number, detail: unknown): string {
   return API_ERROR_MESSAGES[status] ?? (status >= 500 ? "服务暂时出错，请稍后重试。" : "请求未完成，请稍后重试。");
 }
 
-export async function createJob(
-  req: CreateJobRequest,
-): Promise<CreateJobResponse> {
-  const resp = await authenticatedFetch(`${BASE}/jobs`, {
-    method: "POST",
+// A lost acknowledgement can mean a real job exists. Never resend a POST.
+async function startJob(url: string, init: RequestInit): Promise<CreateJobResponse> {
+  const signal = AbortSignal.timeout(45_000);
+  try {
+    const response = await authenticatedFetch(url, { ...init, method: "POST", signal });
+    const job = await asJson<CreateJobResponse>(response);
+    if (!job?.job_id || !job.status) throw new TypeError("Missing job acknowledgement");
+    return job;
+  } catch (error) {
+    if (signal.aborted || error instanceof TypeError || error instanceof SyntaxError ||
+        (error instanceof ApiError && error.status >= 500)) {
+      throw new Error("未能确认任务是否创建。请先到“我的记录”刷新查看，避免重复提交。", { cause: error });
+    }
+    throw error;
+  }
+}
+
+export function createJob(req: CreateJobRequest): Promise<CreateJobResponse> {
+  return startJob(`${BASE}/jobs`, {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(req),
   });
-  return asJson<CreateJobResponse>(resp);
+}
+
+// A stalled lookup must not leave the editor or the history toolbar locked.
+async function readJobData<T>(url: string, signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(35_000);
+  try {
+    return await asJson<T>(await authenticatedFetch(url, {
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+    }));
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (deadline.aborted || error instanceof TypeError || error instanceof SyntaxError) {
+      throw new Error("暂时无法读取任务状态，请稍后刷新或重试。", { cause: error });
+    }
+    throw error;
+  }
 }
 
 export async function getJob(jobId: string, signal?: AbortSignal): Promise<JobSnapshot> {
-  const resp = await authenticatedFetch(`${BASE}/jobs/${encodeURIComponent(jobId)}`, { signal });
-  return asJson<JobSnapshot>(resp);
+  return readJobData<JobSnapshot>(`${BASE}/jobs/${encodeURIComponent(jobId)}`, signal);
 }
 
 export async function rerunJob(jobId: string): Promise<CreateJobResponse> {
-  return asJson(await authenticatedFetch(`${BASE}/jobs/${encodeURIComponent(jobId)}/rerun`, { method: "POST" }));
+  return startJob(`${BASE}/jobs/${encodeURIComponent(jobId)}/rerun`, {});
 }
 
 export async function deleteJob(jobId: string): Promise<void> {
@@ -93,7 +121,7 @@ export async function deleteJob(jobId: string): Promise<void> {
 }
 
 export async function listJobs(offset = 0, signal?: AbortSignal): Promise<{ items: JobSummary[]; total: number }> {
-  return asJson(await authenticatedFetch(`${BASE}/me/jobs?limit=20&offset=${offset}`, { signal }));
+  return readJobData<{ items: JobSummary[]; total: number }>(`${BASE}/me/jobs?limit=20&offset=${offset}`, signal);
 }
 
 export async function getWatchlist(signal?: AbortSignal): Promise<{ items: Stock[] }> {

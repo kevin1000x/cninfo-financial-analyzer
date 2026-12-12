@@ -1,7 +1,9 @@
 import { useId, useRef, useState } from "react";
 import { Button } from "@/components/ui";
+import { Icon } from "@/components/Icon";
 
 interface Props {
+  inputRef?: React.RefObject<HTMLTextAreaElement | null>;
   value: string;
   onChange(v: string): void;
   onSubmit(q: string): void;
@@ -25,6 +27,7 @@ interface Props {
 const encoder = new TextEncoder();
 
 export function AskForm({
+  inputRef,
   value,
   onChange,
   onSubmit,
@@ -35,12 +38,13 @@ export function AskForm({
   submitLabel = "提问",
   busyLabel = "正在算…",
   emptyHint = "先写一个问题，再点提问。",
-  hint = "只接受一个问题字符串 —— 没有文件上传，不收你自己的财务数据",
+  hint = "请用文字提问，勿粘贴私人报表。",
   rows = 2,
 }: Props) {
   const id = useId();
   const [attempted, setAttempted] = useState(false);
-  const ref = useRef<HTMLTextAreaElement>(null);
+  const localRef = useRef<HTMLTextAreaElement>(null);
+  const ref = inputRef ?? localRef;
 
   // Bytes, not characters: the server's limit is on UTF-8 bytes and a Chinese
   // question is 3 bytes per character. A character counter would tell the
@@ -65,13 +69,22 @@ export function AskForm({
   }
 
   return (
-    <form onSubmit={submit} className="flex flex-col gap-2.5">
-      <label
-        htmlFor={id}
-        className="text-xs font-medium tracking-widest text-fg-4 uppercase"
-      >
-        {label}
-      </label>
+    <form
+      onSubmit={submit}
+      className="workbench-panel flex flex-col gap-3 p-4 sm:p-5 lg:self-stretch"
+      aria-busy={busy}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <label htmlFor={id} className="text-base font-semibold">
+          {label}
+        </label>
+        <span
+          id={`${id}-bytes`}
+          className={`font-mono text-xs tabular-nums ${tooLong ? "text-red-700" : "text-fg-3"}`}
+        >
+          {bytes} / {maxBytes} 字节
+        </span>
+      </div>
 
       <textarea
         id={id}
@@ -79,31 +92,39 @@ export function AskForm({
         rows={rows}
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          if (!e.repeat) e.currentTarget.form?.requestSubmit();
+        }}
+        aria-keyshortcuts="Control+Enter Meta+Enter"
         disabled={busy}
         aria-invalid={invalid}
-        aria-describedby={`${id}-hint`}
+        aria-describedby={`${id}-hint ${id}-bytes`}
         placeholder={placeholder}
-        className={`w-full resize-y rounded-md border bg-surface-2 px-3 py-2.5 font-mono text-[13px] leading-relaxed text-fg transition-[border-color] duration-150 ease-out-expo placeholder:text-fg-4 focus-visible:ring-2 focus-visible:ring-accent/50 focus-visible:outline-none disabled:opacity-60 ${
-          invalid ? "border-red-500/50" : "border-border-strong"
+        className={`w-full grow resize-y rounded-md border bg-surface px-3 py-2.5 text-base leading-relaxed text-fg placeholder:text-fg-3 focus:border-accent focus:ring-2 focus:ring-accent/20 focus:outline-none disabled:opacity-60 sm:text-sm ${
+          invalid ? "border-red-500" : "border-border-strong"
         }`}
       />
 
-      <div className="flex flex-wrap items-center gap-3">
-        <Button type="submit" variant="primary" disabled={busy}>
+      <p
+        id={`${id}-hint`}
+        aria-live="polite"
+        className={`text-xs leading-relaxed ${invalid ? "text-red-700" : "text-fg-2"}`}
+      >
+        {tooLong
+          ? `超出 ${bytes - maxBytes} 字节，请缩短后提交。`
+          : attempted && empty
+            ? emptyHint
+            : hint}
+      </p>
+
+      <div className="flex items-center justify-end gap-4">
+        <span className="hidden text-xs text-fg-3 sm:inline">Ctrl / ⌘ + Enter 提交</span>
+        <Button type="submit" variant="primary" className="w-full sm:w-auto" disabled={busy}>
+          <Icon name="audit" size={17} />
           {busy ? busyLabel : submitLabel}
         </Button>
-
-        <span
-          id={`${id}-hint`}
-          aria-live="polite"
-          className={`text-xs ${invalid ? "text-red-600 dark:text-red-400" : "text-fg-3"}`}
-        >
-          {tooLong
-            ? `太长了：${bytes} / ${maxBytes} 字节。删掉一些再提交。`
-            : attempted && empty
-              ? emptyHint
-              : hint}
-        </span>
       </div>
     </form>
   );

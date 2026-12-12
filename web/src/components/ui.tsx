@@ -94,16 +94,5 @@ export function Chip({
 }
 
 export function Logomark({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 32 32" aria-hidden="true" className={className}>
-      <rect x="1" y="1" width="30" height="30" rx="7" className="fill-fg" />
-      <path
-        d="M9 11h14M9 16h14M9 21h8"
-        stroke="var(--surface)"
-        strokeWidth="2.4"
-        strokeLinecap="round"
-      />
-      <circle cx="23.5" cy="21" r="2.5" className="fill-accent" />
-    </svg>
-  );
+  return <img src="/art/mark.png" width="36" height="36" alt="" className={cn("rounded-lg", className)} />;
 }

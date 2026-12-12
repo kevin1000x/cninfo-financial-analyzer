@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, cancelJob, deleteJob, rerunJob } from "./api";
+import { ApiError, cancelJob, createJob, deleteJob, rerunJob } from "./api";
 
 
 // Transport contract tests use an explicit auth boundary; real local .env files
@@ -89,7 +89,7 @@ describe("history mutations", () => {
     const fetcher = vi.fn(async () => jsonResponse({ job_id: "new-id", status: "pending" }, 200));
     vi.stubGlobal("fetch", fetcher);
     await expect(rerunJob("old-id")).resolves.toEqual({ job_id: "new-id", status: "pending" });
-    expect(fetcher).toHaveBeenCalledWith("/api/proxy/jobs/old-id/rerun", { method: "POST", headers: expect.any(Headers) });
+    expect(fetcher).toHaveBeenCalledWith("/api/proxy/jobs/old-id/rerun", { method: "POST", headers: expect.any(Headers), signal: expect.any(AbortSignal) });
   });
   it("accepts an empty 204 deletion response without trying to parse JSON", async () => {
     const fetcher = vi.fn(async () => new Response(null, { status: 204 }));
@@ -102,5 +102,22 @@ describe("history mutations", () => {
     await expect(deleteJob("old-id")).rejects.toMatchObject({ status: 404 });
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ detail: "busy" }, 429)));
     await expect(rerunJob("old-id")).rejects.toMatchObject({ status: 429 });
+  });
+});
+
+describe("uncertain job creation", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each(["dropped", "gateway", "invalid"] as const)("does not replay a %s response", async failure => {
+    const fetcher = vi.fn(async () => {
+      if (failure === "dropped") throw new TypeError("network");
+      if (failure === "gateway") return new Response(null, { status: 504 });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await expect(createJob({ company_codes: ["600519"], years: [2023], report_types: ["annual"] }))
+      .rejects.toThrow("我的记录");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await expect(rerunJob("saved-id")).rejects.toThrow("避免重复提交");
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 });

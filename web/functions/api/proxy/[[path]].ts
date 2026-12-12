@@ -17,6 +17,20 @@ export const onRequest = async ({ request, env, params }: PagesContext): Promise
   }
   const segments = params.path ?? [];
   const path = segments.join("/");
+  // Public readiness is a boolean only. Never relay cookies, credentials,
+  // deployment checks, query parameters or upstream error bodies.
+  if (path === "readyz") {
+    if (request.method !== "GET") return json(405, "不支持此请求方式。");
+    let ready = false;
+    try {
+      const probe = await fetch(env.API_BASE.replace(/\/$/, "") + "/readyz", {
+        signal: AbortSignal.timeout(11_000), redirect: "error",
+      });
+      ready = probe.ok && (await probe.json() as { ready?: unknown }).ready === true;
+    } catch { /* Timeout, non-JSON or start-up failure. */ }
+    return Response.json({ ready }, { status: ready ? 200 : 503, headers: { "Cache-Control": "no-store" } });
+  }
+
   // Never attach privileged credentials to arbitrary upstream paths.
   const isPublic = path === "stocks" || path === "healthz";
   const allowedMethods = isPublic ? ["GET"]

@@ -95,3 +95,28 @@ it("audit denies anonymous and platform-token replacement in Supabase mode", asy
   expect((await auditProxy({ ...context, env: { ...context.env, AUDIT_PLATFORM_TOKEN: "platform" } })).status).toBe(500);
   expect(fetcher).not.toHaveBeenCalled();
 });
+
+it("exposes only the readiness boolean without forwarding credentials, query or internal checks", async () => {
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ ready: true, checks: { private: true } }))
+    .mockResolvedValueOnce(Response.json({ ready: false }))
+    .mockResolvedValueOnce(new Response("<html>starting</html>"))
+    .mockRejectedValueOnce(new TypeError("network"));
+  vi.stubGlobal("fetch", fetcher);
+  const context = {
+    request: new Request("https://web.example/api/proxy/readyz?extra=test", { headers: { Authorization: "Bearer private" } }),
+    env: { ...base, AUTH_MODE: "legacy" as const, API_TOKEN: "legacy" },
+    params: { path: ["readyz"] },
+  };
+  for (const expected of [true, false, false, false]) {
+    const response = await onRequest(context);
+    expect(response.status).toBe(expected ? 200 : 503);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ ready: expected });
+  }
+  expect(fetcher.mock.calls[0][0]).toBe("https://backend.example/readyz");
+  expect(fetcher.mock.calls[0][1]?.headers).toBeUndefined();
+  const post = new Request("https://web.example/api/proxy/readyz", { method: "POST" });
+  expect((await onRequest({ ...context, request: post })).status).toBe(405);
+  expect(fetcher).toHaveBeenCalledTimes(4);
+});

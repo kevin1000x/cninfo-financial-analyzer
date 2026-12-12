@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import type { JobSnapshot } from "@/lib/types";
 import { companyName, REPORT_LABELS } from "@/lib/workbench";
 
@@ -9,7 +10,7 @@ export function TaskConfiguration({ spec }: { spec: JobSnapshot["spec"] }) {
   const metricsKnown = hasMetrics || (spec.financial_data_source === "none" && spec.financial_data_csv === null);
   const financialSource = spec.rerun_safe === false ? "原财务数据文件（未保存）" : spec.financial_data_csv ? "已配置财务数据文件" : "AKShare 年度财务数据";
   return <section className="workbench-panel configuration-panel" aria-label="当前任务配置">
-    <div className="panel-heading"><h2>当前任务配置</h2><span className="eyebrow">本批次 · 只读</span></div>
+    <div className="panel-heading"><h2><Icon name="settings" size={19} />当前任务配置</h2><span className="eyebrow">本批次 · 只读</span></div>
     <dl className="space-y-5">
       <div><dt className="field-label"><span>分析公司</span><span>{spec.company_codes.length} 家</span></dt><dd><ul className="flex flex-wrap gap-2">{spec.company_codes.map(code => {
         const name = companyName(code, spec.company_names);
